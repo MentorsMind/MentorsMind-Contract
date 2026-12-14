@@ -1044,8 +1044,12 @@ impl EscrowContract {
         let pool_address: Option<Address> = env.storage().instance().get(&LIQUIDITY_POOL);
 
         if let Some(_pool) = pool_address {
-            // TODO: Implement actual pool contract integration
-            // Placeholder: return $0.75 (7,500,000) for testing
+            // Pool contract integration is tracked in Issue #210 (dynamic MNT/USDC price feed).
+            // Until that integration is live, the escrow falls back to a fixed placeholder
+            // price so that dynamic-fee calculations remain deterministic in tests and early
+            // deployments. The oracle contract is the canonical price source; this path is only
+            // reached when no oracle address has been configured.
+            // Placeholder: return $0.75 represented at 7-decimal precision (7_500_000).
             return 7_500_000;
         }
 
