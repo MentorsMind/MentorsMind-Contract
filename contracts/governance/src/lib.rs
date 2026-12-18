@@ -699,12 +699,31 @@ impl GovernanceContract {
             .get(&SNAPSHOT)
             .expect("snapshot not set");
 
-        // === OPTIMIZATION: Combine cross-contract calls to reduce overhead ===
+        // Start the snapshot with one bounded page. The remaining pages are
+        // submitted through `record_snapshot_page` before voting begins.
         env.invoke_contract::<()>(
             &snapshot_contract,
-            &Symbol::new(&env, "record_snapshot"),
+            &Symbol::new(&env, "record_snapshot_page"),
+            (
+                count,
+                0u32,
+                shared::pagination::MAX_PAGE_SIZE,
+            )
+                .into_val(&env),
+        );
+
+        let (progress, staker_count): (u32, u32) = env.invoke_contract(
+            &snapshot_contract,
+            &Symbol::new(&env, "get_snapshot_progress"),
             (count,).into_val(&env),
         );
+        if progress == staker_count {
+            env.invoke_contract::<()>(
+                &snapshot_contract,
+                &Symbol::new(&env, "snapshot_complete"),
+                (count,).into_val(&env),
+            );
+        }
 
         let total_supply_snapshot: i128 = env.invoke_contract(
             &snapshot_contract,
@@ -737,12 +756,17 @@ impl GovernanceContract {
             .get(&MIN_PROPOSER_BALANCE_SYM)
             .unwrap_or(0i128);
         if min_bal > 0 {
-            let proposer_balance: i128 = env.invoke_contract(
-                &snapshot_contract,
-                &Symbol::new(&env, "get_snapshot_balance"),
-                (count, proposer.clone()).into_val(&env),
+            let staking_contract: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::StakingContract)
+                .expect("staking contract not set");
+            let proposer_stake: StakeRecord = env.invoke_contract(
+                &staking_contract,
+                &Symbol::new(&env, "get_stake"),
+                (proposer.clone(),).into_val(&env),
             );
-            if proposer_balance < min_bal {
+            if proposer_stake.amount < min_bal {
                 panic!("insufficient proposer balance at snapshot");
             }
         }
@@ -783,6 +807,43 @@ impl GovernanceContract {
         );
 
         count
+    }
+
+    /// Record the next bounded staker page for an existing proposal snapshot.
+    pub fn record_snapshot_page(
+        env: Env,
+        snapshot_id: u32,
+        start_index: u32,
+        page_size: u32,
+    ) {
+        Self::require_initialized(&env);
+        let _ = Self::get_proposal(env.clone(), snapshot_id);
+        let snapshot_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&SNAPSHOT)
+            .expect("snapshot not set");
+        env.invoke_contract::<()>(
+            &snapshot_contract,
+            &Symbol::new(&env, "record_snapshot_page"),
+            (snapshot_id, start_index, page_size).into_val(&env),
+        );
+    }
+
+    /// Finalize a proposal snapshot after all pages have been recorded.
+    pub fn snapshot_complete(env: Env, snapshot_id: u32) {
+        Self::require_initialized(&env);
+        let _ = Self::get_proposal(env.clone(), snapshot_id);
+        let snapshot_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&SNAPSHOT)
+            .expect("snapshot not set");
+        env.invoke_contract::<()>(
+            &snapshot_contract,
+            &Symbol::new(&env, "snapshot_complete"),
+            (snapshot_id,).into_val(&env),
+        );
     }
 
     /// Determine the voting window and weight multiplier for a proposal at
@@ -840,6 +901,14 @@ impl GovernanceContract {
             .persistent()
             .get(&SNAPSHOT)
             .expect("snapshot not set");
+        let snapshot_ready: bool = env.invoke_contract(
+            &snapshot_contract,
+            &Symbol::new(&env, "is_snapshot_complete"),
+            (proposal_id,).into_val(&env),
+        );
+        if !snapshot_ready {
+            panic!("snapshot incomplete");
+        }
         let delegation_contract: Address = env
             .storage()
             .persistent()
@@ -2516,10 +2585,29 @@ mod tests {
 
     #[contractimpl]
     impl MockSnapshot {
-        pub fn record_snapshot(env: Env, _id: u32) {
+        pub fn record_snapshot_page(
+            env: Env,
+            _id: u32,
+            _start_index: u32,
+            _page_size: u32,
+        ) {
             env.storage()
                 .persistent()
                 .set(&symbol_short!("TOT_SUP"), &1000i128);
+        }
+        pub fn get_snapshot_progress(_env: Env, _id: u32) -> (u32, u32) {
+            (1, 1)
+        }
+        pub fn snapshot_complete(env: Env, _id: u32) {
+            env.storage()
+                .persistent()
+                .set(&symbol_short!("COMPLETE"), &true);
+        }
+        pub fn is_snapshot_complete(env: Env, _id: u32) -> bool {
+            env.storage()
+                .persistent()
+                .get(&symbol_short!("COMPLETE"))
+                .unwrap_or(false)
         }
         pub fn get_total_supply_at(env: Env, _id: u32) -> i128 {
             env.storage()

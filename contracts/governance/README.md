@@ -133,13 +133,17 @@ Published directly via `env.events().publish`:
 | Contract | Address stored as | Functions called |
 |---|---|---|
 | MNT token | `TOKEN` | `balance`, `total_supply` |
-| Snapshot | `SNAPSHOT` | `record_snapshot`, `get_total_supply_at`, `get_snapshot_balance` |
+| Snapshot | `SNAPSHOT` | `record_snapshot_page`, `snapshot_complete`, `get_total_supply_at`, `get_snapshot_balance` |
 | Delegation | `DelegationContract` | `get_delegated_power_at_snapshot` |
 | Templates | `TMPLATES` | `get_template_hash` |
 | Staking | `StakingContract` | `get_stake` (proposer `staked_at` for holding period) |
 | Timelock | `Timelock` | `schedule`; timelock auth required by `execute_queued_proposal` |
 | MultisigAdmin | `MultisigAdmin` | `get_proposal`, `get_threshold`, `execute_action` (cancel escalation) |
 | Escrow | passed to `propose_rollback_review` | `link_governance_rollback_review` |
+
+Large proposal snapshots begin with one bounded page. Continue capture through
+`record_snapshot_page(snapshot_id, start_index, page_size)` and call
+`snapshot_complete(snapshot_id)` before voters can cast votes.
 
 ## Testing
 
