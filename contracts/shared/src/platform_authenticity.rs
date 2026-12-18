@@ -138,3 +138,19 @@ pub fn detect_fee_evasion(
         penalty_tier: penalty,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_platform_bypass_counts_only_prices_below_threshold() {
+        let env = Env::default();
+
+        let at_threshold = detect_platform_bypass(&env, 0, LOW_FEE_THRESHOLD);
+        assert_eq!(at_threshold.low_fee_count, 0);
+
+        let below_threshold = detect_platform_bypass(&env, 0, LOW_FEE_THRESHOLD - 1);
+        assert_eq!(below_threshold.low_fee_count, 1);
+    }
+}
