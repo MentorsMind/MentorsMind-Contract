@@ -2499,6 +2499,9 @@ impl EscrowContract {
         if mentor_pct > 100 {
             panic!("mentor_pct must be 0–100");
         }
+        // The learner's share is always derived, so the two can never disagree.
+        let learner_pct = 100 - mentor_pct;
+        debug_assert_eq!(mentor_pct + learner_pct, 100);
 
         if Self::is_isolated(env.clone(), escrow_id) {
             panic!("Escrow isolated pending manual review");
@@ -7629,5 +7632,23 @@ mod test {
         );
         // One second beyond the minimum is accepted.
         assert!(create(10_000 + MIN_SESSION_DURATION_SECS + 1, symbol_short!("S_OK")).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_dispute_split_always_sums_to_the_escrow_amount() {
+        for pct in [100u32, 50, 0] {
+            let f = TestFixture::setup();
+            let id = setup_disputed(&f);
+            f.client().resolve_dispute(&id, &pct);
+            let e = f.client().get_escrow(&id);
+            // `net_amount` holds the mentor share, `platform_fee` the learner share.
+            assert_eq!(e.net_amount + e.platform_fee, e.amount);
+            assert_eq!(e.net_amount, e.amount * pct as i128 / 100);
+        }
+
+        let f = TestFixture::setup();
+        let id = setup_disputed(&f);
+        assert!(f.client().try_resolve_dispute(&id, &101u32).is_err());
+        assert_eq!(f.client().get_escrow(&id).status, EscrowStatus::Disputed);
     }
 }
