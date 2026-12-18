@@ -81,6 +81,12 @@ detect_staking_coordination(env, staker: Address) -> bool
 audit_epoch_fairness(env, epoch: u64) -> TokenomicsAuditResult
 ```
 
+These game theory entry points do not escalate to governance:
+
+- `verify_incentive_compatibility` computes its result on each call and does not store it. An incompatible result creates no governance proposal or alert, so callers must check the `compatible` field and escalate themselves.
+- The result depends on `CollusionSignal(mentor)`, which no function in this contract writes. Without that entry the mentor is reported as compatible, so `compatible: true` is not evidence that any detection ran.
+- `adjust_game_theory_parameters` stores `GameTheoryState`, which no function in this contract reads back.
+
 ### Disaster Recovery
 
 ```rust
