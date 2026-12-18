@@ -164,6 +164,12 @@ mod tests {
     }
 
     #[test]
+    fn bounds_zero_limit_yields_single_item_page() {
+        assert_eq!(Pagination::bounds(10, 0, 0), (0, 1));
+        assert_eq!(Pagination::bounds(10, 9, 0), (9, 10));
+    }
+
+    #[test]
     fn operation_budget_succeeds_exactly_max_times() {
         let max = 3;
         let mut budget = OperationBudget::new(max);
