@@ -17,7 +17,8 @@ use shared::{
     SnapshotMeta, StakeRecord, StakedEventData, StakingActionRecord, StateSnapshot,
     StateVerificationReport, SuspiciousPatternFlag, TokenomicsAuditResult, Validator,
     EMERGENCY_THRESHOLD, MAX_SNAPSHOTS, MIN_POSITION_DELTA_SECS, MIN_STAKING_DURATION_SECS,
-    PATTERN_DETECTION_WINDOW, REWARD_LOCKUP_SECS, REWARD_MULTIPLIER_MIN_BPS,
+    PATTERN_DETECTION_WINDOW, REWARD_LOCKUP_SECS, REWARD_MULTIPLIER_MAX_BPS,
+    REWARD_MULTIPLIER_MIN_BPS, validate_multiplier_bounds,
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
@@ -55,6 +56,7 @@ pub enum Error {
     NoClaimableRewards = 21,
     MinDurationNotReached = 22,
     SnapshotNotFound = 23,
+    VelocityRiskDetected = 24,
 }
 
 // ---------------------------------------------------------------------------
@@ -103,6 +105,9 @@ const MAX_FINANCIAL_AMOUNT: i128 = 1_000_000_000_000_000; // 100M tokens @ 7 dec
 /// operators at that scale should fall back to distribute_revenue_batch,
 /// which trades the anti-dilution guarantee for real pagination.
 const MAX_STAKERS_PER_SNAPSHOT: u32 = 500;
+
+/// Retain flagged velocity reports for post-hoc economic audits.
+const VELOCITY_REPORT_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Economic Protection & Sustainability Constants
@@ -275,6 +280,10 @@ pub enum DataKey {
     EcosystemHealthIndicators,
     /// Last velocity/concentration audit report.
     EconomicVelocityReport,
+    /// Flagged velocity report retained for a specific staker and timestamp.
+    VelocityReport(Address, u64),
+    /// Timestamp index for pruning a staker's retained velocity reports.
+    VelocityReportTimestamps(Address),
     /// Last correlated multi-vector threat report.
     MultiVectorThreatReport,
 }
@@ -424,6 +433,9 @@ impl StakingContract {
     ) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
+        }
+        if !validate_multiplier_bounds(REWARD_MULTIPLIER_MIN_BPS, REWARD_MULTIPLIER_MAX_BPS) {
+            return Err(Error::InvalidState);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::MNTToken, &mnt_token);
@@ -776,6 +788,10 @@ impl StakingContract {
         }
 
         mentor.require_auth();
+
+        if Self::velocity_flag_active(&env, &mentor, env.ledger().timestamp()) {
+            return Err(Error::VelocityRiskDetected);
+        }
 
         let mnt_token: Address = env
             .storage()
@@ -3323,6 +3339,7 @@ impl StakingContract {
     /// detect artificial scarcity, hoarding, and velocity manipulation.
     pub fn audit_token_velocity(
         env: Env,
+        staker: Address,
         observed_volume: i128,
         concentration_bps: u32,
     ) -> Result<EconomicVelocityReport, Error> {
@@ -3336,6 +3353,18 @@ impl StakingContract {
             observed_volume,
             concentration_bps,
         );
+        let now = env.ledger().timestamp();
+        let mut timestamps = Self::prune_velocity_reports(&env, &staker, now);
+        if report.stabilization_required {
+            env.storage()
+                .persistent()
+                .set(&DataKey::VelocityReport(staker.clone(), now), &report);
+            timestamps.push_back(now);
+            env.storage().persistent().set(
+                &DataKey::VelocityReportTimestamps(staker),
+                &timestamps,
+            );
+        }
         env.storage()
             .persistent()
             .set(&DataKey::EconomicVelocityReport, &report);
@@ -3353,6 +3382,66 @@ impl StakingContract {
             );
         }
         Ok(report)
+    }
+
+    /// Remove retained velocity reports older than the configured audit window.
+    pub fn cleanup_velocity_reports(env: Env, staker: Address) -> u32 {
+        let now = env.ledger().timestamp();
+        let previous: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReportTimestamps(staker.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let retained = Self::prune_velocity_reports(&env, &staker, now);
+        previous.len().saturating_sub(retained.len())
+    }
+
+    fn prune_velocity_reports(env: &Env, staker: &Address, now: u64) -> Vec<u64> {
+        let cutoff = now.saturating_sub(VELOCITY_REPORT_RETENTION_SECS);
+        let previous: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReportTimestamps(staker.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        let mut retained = Vec::new(env);
+        for timestamp in previous.iter() {
+            if timestamp >= cutoff {
+                retained.push_back(timestamp);
+            } else {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::VelocityReport(staker.clone(), timestamp));
+            }
+        }
+        if retained.is_empty() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::VelocityReportTimestamps(staker.clone()));
+        } else {
+            env.storage()
+                .persistent()
+                .set(&DataKey::VelocityReportTimestamps(staker.clone()), &retained);
+        }
+        retained
+    }
+
+    fn velocity_flag_active(env: &Env, staker: &Address, now: u64) -> bool {
+        let timestamps: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReportTimestamps(staker.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        for timestamp in timestamps.iter() {
+            if now.checked_sub(timestamp).unwrap_or(0) <= VELOCITY_REPORT_RETENTION_SECS
+                && env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::VelocityReport(staker.clone(), timestamp))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Combine governance, economic, technical, and social risk signals into
@@ -3958,6 +4047,52 @@ mod test {
         let f = Fixture::setup();
         let result = f.client().try_initialize(&f.admin, &f.mnt_id, &None);
         assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+    }
+
+    #[test]
+    fn test_flagged_velocity_report_is_stored_and_blocks_staking() {
+        let f = Fixture::setup();
+        let staker = Address::generate(&f.env);
+        f.fund(&staker, 200);
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::TotalStaked, &1_000i128);
+
+        let report = f.client().audit_token_velocity(&staker, &600, &4_000);
+        let timestamp = f.env.ledger().timestamp();
+        let stored: EconomicVelocityReport = f
+            .env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReport(staker.clone(), timestamp))
+            .expect("flagged report should be retained");
+        assert!(report.stabilization_required);
+        assert_eq!(stored, report);
+
+        let result = f.client().try_stake(&staker, &100, &30);
+        assert_eq!(result, Err(Ok(Error::VelocityRiskDetected)));
+    }
+
+    #[test]
+    fn test_velocity_report_cleanup_removes_expired_reports() {
+        let f = Fixture::setup();
+        let staker = Address::generate(&f.env);
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::TotalStaked, &1_000i128);
+        let timestamp = f.env.ledger().timestamp();
+        f.client().audit_token_velocity(&staker, &600, &4_000);
+
+        f.env
+            .ledger()
+            .set_timestamp(VELOCITY_REPORT_RETENTION_SECS + 1);
+        assert_eq!(f.client().cleanup_velocity_reports(&staker), 1);
+        assert!(!f.env.storage().persistent().has(&DataKey::VelocityReport(
+            staker.clone(),
+            timestamp
+        )));
     }
 
     #[test]
