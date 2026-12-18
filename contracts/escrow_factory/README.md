@@ -82,6 +82,12 @@ pub struct EscrowInfo {
 - Session IDs must be unique to prevent conflicts
 - Only admin can upgrade implementation contract
 
+### Sanctions Screening
+
+The factory does not screen for sanctioned parties. `deploy_escrow` does not query the sanctions contract for the mentor or the learner, and the factory has no function for configuring a sanctions contract, either on itself or on the escrow instances it deploys.
+
+Do not treat a successful deployment as evidence that either party passed screening. Integrators that need screening should call `is_sanctioned(address)` on the sanctions contract for both the mentor and the learner before calling `deploy_escrow`. Such an off-chain or caller-side check is not enforced by the factory.
+
 ## Testing
 
 Run the comprehensive test suite:
