@@ -3119,6 +3119,7 @@ impl EscrowContract {
             .unwrap_or(EmergencyCircuitBreaker {
                 window_start: now,
                 released_in_window: 0,
+                full_cap_expiry: 0,
             });
         let updated_circuit = match MultisigValidation::check_circuit_breaker(
             &circuit,

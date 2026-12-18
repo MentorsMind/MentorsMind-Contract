@@ -23,6 +23,10 @@ pub const EMERGENCY_CIRCUIT_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// inside one circuit-breaker window (1_000 bps = 10%).
 pub const EMERGENCY_RELEASE_CAP_BPS: i128 = 1_000;
 
+/// Extra lockout after the full cap is consumed: releases stay blocked for two
+/// circuit-breaker windows from the release that reached the cap.
+pub const EMERGENCY_FULL_CAP_COOLDOWN_SECS: u64 = 2 * EMERGENCY_CIRCUIT_WINDOW_SECS;
+
 /// Basis-points denominator.
 pub const EMERGENCY_BPS_DENOM: i128 = 10_000;
 
@@ -127,6 +131,10 @@ pub struct EmergencyCircuitBreaker {
     pub window_start: u64,
     /// Cumulative amount released via emergency paths in this window.
     pub released_in_window: i128,
+    /// Releases are blocked until `now` passes this timestamp. Set to
+    /// `now + EMERGENCY_FULL_CAP_COOLDOWN_SECS` when the full cap is consumed;
+    /// 0 when no cooldown is active.
+    pub full_cap_expiry: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +251,11 @@ impl MultisigValidation {
         pool_total: i128,
         additional: i128,
     ) -> Result<EmergencyCircuitBreaker, ()> {
+        // A fully consumed cap blocks every release until the cooldown ends.
+        if state.full_cap_expiry != 0 && now <= state.full_cap_expiry {
+            return Err(());
+        }
+
         let mut window_start = state.window_start;
         let mut released = state.released_in_window;
 
@@ -257,9 +270,16 @@ impl MultisigValidation {
             return Err(());
         }
 
+        let full_cap_expiry = if max > 0 && new_total >= max {
+            now.saturating_add(EMERGENCY_FULL_CAP_COOLDOWN_SECS)
+        } else {
+            0
+        };
+
         Ok(EmergencyCircuitBreaker {
             window_start,
             released_in_window: new_total,
+            full_cap_expiry,
         })
     }
 
@@ -392,6 +412,7 @@ mod tests {
         let state = EmergencyCircuitBreaker {
             window_start: 0,
             released_in_window: 0,
+            full_cap_expiry: 0,
         };
         let pool = 1_000_000i128;
         // 10% = 100_000
@@ -406,6 +427,7 @@ mod tests {
         let state = EmergencyCircuitBreaker {
             window_start: 0,
             released_in_window: 100_000,
+            full_cap_expiry: 0,
         };
         let pool = 1_000_000i128;
         let reset = MultisigValidation::check_circuit_breaker(
@@ -433,5 +455,58 @@ mod tests {
             &role,
             1_000 + EMERGENCY_ADMIN_TTL_SECS
         ));
+    }
+
+    #[test]
+    fn circuit_breaker_full_cap_blocks_for_two_windows() {
+        let state = EmergencyCircuitBreaker {
+            window_start: 0,
+            released_in_window: 0,
+            full_cap_expiry: 0,
+        };
+        let pool = 1_000_000i128;
+        // Consuming exactly the 10% cap starts the double-window cooldown.
+        let tripped = MultisigValidation::check_circuit_breaker(&state, 100, pool, 100_000)
+            .expect("the cap itself is releasable");
+        assert_eq!(tripped.full_cap_expiry, 100 + 2 * EMERGENCY_CIRCUIT_WINDOW_SECS);
+
+        // Still blocked after one window, and at the expiry instant itself.
+        assert!(MultisigValidation::check_circuit_breaker(
+            &tripped,
+            100 + EMERGENCY_CIRCUIT_WINDOW_SECS + 1,
+            pool,
+            1
+        )
+        .is_err());
+        assert!(MultisigValidation::check_circuit_breaker(
+            &tripped,
+            tripped.full_cap_expiry,
+            pool,
+            1
+        )
+        .is_err());
+
+        // Releases resume once now > full_cap_expiry, with a fresh window.
+        let reopened = MultisigValidation::check_circuit_breaker(
+            &tripped,
+            tripped.full_cap_expiry + 1,
+            pool,
+            1,
+        )
+        .expect("cooldown elapsed");
+        assert_eq!(reopened.full_cap_expiry, 0);
+        assert_eq!(reopened.released_in_window, 1);
+    }
+
+    #[test]
+    fn circuit_breaker_partial_use_sets_no_cooldown() {
+        let state = EmergencyCircuitBreaker {
+            window_start: 0,
+            released_in_window: 0,
+            full_cap_expiry: 0,
+        };
+        let partial = MultisigValidation::check_circuit_breaker(&state, 100, 1_000_000, 99_999)
+            .expect("under the cap");
+        assert_eq!(partial.full_cap_expiry, 0);
     }
 }
