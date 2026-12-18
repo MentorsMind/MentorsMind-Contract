@@ -2102,8 +2102,13 @@ impl EscrowContract {
     ///
     /// If cross-contract prechecks (reputation update, insurance check, fee
     /// calculation) fail, the failure is counted against
-    /// `MAX_FAILED_ATTEMPTS` (3).  After 3 consecutive failures the
-    /// auto-release path is permanently disabled for this escrow, and the
+    /// `MAX_AUTO_RELEASE_ATTEMPTS` (10).  Once that many attempts have failed
+    /// the auto-release path is permanently disabled for this escrow.
+    ///
+    /// There is no circuit breaker across escrows: a configured insurance
+    /// contract that fails, or reports a coverage ratio of 0, fails the
+    /// precheck for every escrow and stays integrated.
+    ///
     /// Attempt to automatically release an escrow after the configured delay.
     ///
     /// Anyone can call this to trigger automatic release if the session has ended
