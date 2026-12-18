@@ -64,6 +64,12 @@ const MIN_RESOLUTION_DELAY_SECS: u64 = 24 * 60 * 60;
 
 /// Appeal period after an original resolution during which an appeal may be
 /// submitted and a second arbitrator may override the decision.
+///
+/// The deadline is `resolved_at + APPEAL_PERIOD_SECS` of the original
+/// resolution, and it is inclusive: an action is rejected with
+/// `AppealPeriodExpired` only when `now > deadline`, so one made exactly at the
+/// deadline is still accepted. The same deadline applies both to submitting the
+/// appeal and to the appeal arbitrator submitting the new resolution.
 const APPEAL_PERIOD_SECS: u64 = 72 * 3600;
 
 // ─── Domain types ─────────────────────────────────────────────────────────────
