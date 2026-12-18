@@ -89,6 +89,8 @@ pub enum DataKey {
     VelocityWindowMinted(u64),
     /// Referral MNT minted to one referrer in a velocity window.
     ReferrerWindowMinted(u64, Address),
+    /// Timestamp at which a referrer's velocity window resets and minting is unblocked.
+    VelocityWindowResetAt(Address),
 }
 
 const REWARD_MENTOR: i128 = 50 * 10_000_000; // 50 MNT (7 decimals)
@@ -438,6 +440,17 @@ impl ReferralContract {
             panic!("No rewards to claim");
         }
 
+        // Check velocity window reset timestamp
+        if let Some(reset_at) = env.storage().persistent().get::<DataKey, u64>(&DataKey::VelocityWindowResetAt(referrer.clone())) {
+            let now = env.ledger().timestamp();
+            if now < reset_at {
+                panic!("velocity window not yet reset");
+            } else {
+                // Window has reset, clear the timestamp for next window
+                env.storage().persistent().remove(&DataKey::VelocityWindowResetAt(referrer.clone()));
+            }
+        }
+
         // Detect suspicious referral patterns before processing the claim
         if Self::is_suspicious_referral_pattern(&env, &referrer) {
             // Store claim for manual review instead of processing
@@ -533,6 +546,9 @@ impl ReferralContract {
         if velocity.stabilization_required {
             let window_end = (Self::velocity_window(&env) + 1)
                 .saturating_mul(REFERRAL_VELOCITY_WINDOW_SECS);
+            env.storage()
+                .persistent()
+                .set(&DataKey::VelocityWindowResetAt(referrer.clone()), &window_end);
             env.events().publish(
                 (
                     Symbol::new(&env, "Referral"),
@@ -1655,5 +1671,24 @@ mod test {
 
         assert_eq!(f.client().get_pending_rewards(&referrer), 0);
         assert!(f.client().get_window_minted() > 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "velocity window not yet reset")]
+    fn test_velocity_blocked_before_reset_timestamp() {
+        let f = setup_velocity_fixture();
+        let referrer = Address::generate(&f.env);
+
+        let mut deferred = false;
+        for _ in 0..5 {
+            if complete_and_claim(&f, &referrer) {
+                deferred = true;
+                break;
+            }
+        }
+        assert!(deferred, "rapid completions should trigger a VelocityAlert");
+
+        // Attempt to claim before window resets - should panic
+        f.client().claim_reward(&referrer);
     }
 }

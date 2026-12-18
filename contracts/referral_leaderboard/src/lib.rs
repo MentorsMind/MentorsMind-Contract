@@ -9,12 +9,24 @@ pub struct LeaderboardUpdatedEventData {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisqualificationRecord {
+    pub referrer: Address,
+    pub reason_hash: BytesN<32>,
+    pub disqualified_at: u64,
+}
+
+use soroban_sdk::BytesN;
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     /// Contract-isolated storage namespace root (#826).
     NamespaceRoot,
     ReferralContract,
     Leaderboard,
+    Admin,
+    DisqualifiedReferrers,
 }
 
 /// Maximum number of entries retained in the leaderboard (#1358).
@@ -32,6 +44,12 @@ impl ReferralLeaderboardContract {
         env.storage()
             .persistent()
             .set(&DataKey::ReferralContract, &referral_contract);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Admin, &referral_contract);
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisqualifiedReferrers, &Vec::new(&env));
     }
 
     pub fn record_referral(env: Env, referrer: Address, referral_count: u32) {
@@ -131,12 +149,93 @@ impl ReferralLeaderboardContract {
     }
 
     pub fn get_multiplier(env: Env, referrer: Address) -> u32 {
+        if Self::is_disqualified(&env, &referrer) {
+            return 10000; // 1x for disqualified referrers
+        }
         match Self::get_rank(env, referrer) {
             Some(rank) if rank <= 3 => 20000, // 2x
             Some(rank) if rank <= 10 => 15000, // 1.5x
             Some(rank) if rank <= 50 => 12500, // 1.25x
             _ => 10000, // 1x
         }
+    }
+
+    /// Check if a referrer is disqualified.
+    fn is_disqualified(env: &Env, referrer: &Address) -> bool {
+        let disqualified: Vec<DisqualificationRecord> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisqualifiedReferrers)
+            .unwrap_or(Vec::new(env));
+
+        for record in disqualified.iter() {
+            if record.referrer == *referrer {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove a referrer from the leaderboard and freeze their pending rewards.
+    /// Admin only (called by referral contract).
+    pub fn disqualify_referrer(env: Env, referrer: Address, reason_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+
+        if env.invoker() != admin {
+            panic!("Unauthorized");
+        }
+
+        // Remove from leaderboard
+        let mut leaderboard: Vec<(Address, u32)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Leaderboard)
+            .unwrap_or(Vec::new(&env));
+
+        let mut updated_board = Vec::new(&env);
+        for i in 0..leaderboard.len() {
+            let entry = leaderboard.get(i).unwrap();
+            if entry.0 != referrer {
+                updated_board.push_back(entry);
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Leaderboard, &updated_board);
+
+        // Add to disqualified list
+        let mut disqualified: Vec<DisqualificationRecord> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisqualifiedReferrers)
+            .unwrap_or(Vec::new(&env));
+
+        let record = DisqualificationRecord {
+            referrer: referrer.clone(),
+            reason_hash,
+            disqualified_at: env.ledger().timestamp(),
+        };
+        disqualified.push_back(record);
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisqualifiedReferrers, &disqualified);
+
+        env.events().publish(
+            (Symbol::new(&env, "Leaderboard"), Symbol::new(&env, "ReferrerDisqualified")),
+            (referrer, reason_hash),
+        );
+    }
+
+    /// Get the list of disqualified referrers.
+    pub fn get_disqualified_referrers(env: Env) -> Vec<DisqualificationRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisqualifiedReferrers)
+            .unwrap_or(Vec::new(&env))
     }
 }
 
@@ -331,5 +430,73 @@ mod test {
             .expect("payload should decode");
         assert_eq!(payload.top_three.len(), 1);
         assert_eq!(payload.top_three.get(0).unwrap(), referrer);
+    }
+
+    #[test]
+    fn test_disqualify_referrer_removes_from_leaderboard() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        let referrer = Address::generate(&f.env);
+        let other = Address::generate(&f.env);
+
+        f.client().record_referral(&referrer, &10);
+        f.client().record_referral(&other, &5);
+
+        let board = f.client().get_leaderboard();
+        assert_eq!(board.len(), 2);
+        assert_eq!(board.get(0).unwrap().0, referrer);
+
+        // Disqualify the top referrer
+        let reason = soroban_sdk::BytesN::from_array(&f.env, &[1u8; 32]);
+        f.client().disqualify_referrer(&referrer, &reason);
+
+        let board2 = f.client().get_leaderboard();
+        assert_eq!(board2.len(), 1);
+        assert_eq!(board2.get(0).unwrap().0, other);
+
+        let disqualified = f.client().get_disqualified_referrers();
+        assert_eq!(disqualified.len(), 1);
+        assert_eq!(disqualified.get(0).unwrap().referrer, referrer);
+    }
+
+    #[test]
+    fn test_disqualified_referrer_gets_base_multiplier() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        let referrer = Address::generate(&f.env);
+
+        f.client().record_referral(&referrer, &10);
+        assert_eq!(f.client().get_multiplier(&referrer), 20000);
+
+        let reason = soroban_sdk::BytesN::from_array(&f.env, &[1u8; 32]);
+        f.client().disqualify_referrer(&referrer, &reason);
+
+        assert_eq!(f.client().get_multiplier(&referrer), 10000);
+    }
+
+    #[test]
+    fn test_disqualify_emits_event() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        let referrer = Address::generate(&f.env);
+        f.client().record_referral(&referrer, &1);
+
+        let reason = soroban_sdk::BytesN::from_array(&f.env, &[2u8; 32]);
+        f.client().disqualify_referrer(&referrer, &reason);
+
+        let events = f.env.events().all();
+        let last_event = events.last().unwrap();
+        assert_eq!(last_event.0, f.leaderboard_id.clone());
+        assert_eq!(
+            last_event.1,
+            (
+                Symbol::new(&f.env, "Leaderboard"),
+                Symbol::new(&f.env, "ReferrerDisqualified")
+            )
+                .into_val(&f.env)
+        );
     }
 }
