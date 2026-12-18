@@ -501,6 +501,13 @@ impl AnomalyDetectorContract {
     }
 
     /// Returns true if the user is currently on hold.
+    ///
+    /// Holds do not expire by age. The flag is a bare `bool` with no detection
+    /// timestamp, and it stays in effect until `clear_hold` removes it. The
+    /// storage TTL set on the entry (`HOLD_TTL`) is not an expiry: an archived
+    /// persistent entry can be restored with its value intact. Only the metric
+    /// windows reset with time, and resetting them does not lift a hold.
+    /// `Warning` results are returned and published as events but not stored.
     pub fn is_on_hold(env: Env, user: Address) -> bool {
         env.storage()
             .persistent()
