@@ -58,8 +58,12 @@ const VOTING_PERIOD_SECS: Symbol = symbol_short!("VOT_PER");
 const QUORUM_BPS: Symbol = symbol_short!("QRM_BPS");
 const CURRENT_FEE_BPS: Symbol = symbol_short!("FEE_BPS");
 const CURRENT_AUTO_RELEASE_SECS: Symbol = symbol_short!("AUTO_REL");
-const TEMPLATES: Symbol = symbol_short!("TMPLATES");
 const GOV_STORAGE_SCOPE: Symbol = symbol_short!("mm_gov");
+
+#[contractclient(name = "ProposalTemplatesClient")]
+pub trait ProposalTemplatesContract {
+    fn get_template_hash(env: Env, target: Address, function: Symbol) -> Option<BytesN<32>>;
+}
 
 const DEFAULT_VOTING_PERIOD_SECS: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_QUORUM_BPS: u32 = 1_000; // 10%
@@ -316,6 +320,8 @@ pub enum DataKey {
     /// Staking contract queried for the proposer's `staked_at` timestamp
     /// when enforcing the minimum holding period on `create_proposal`.
     StakingContract,
+    /// Address of the dedicated proposal_templates contract.
+    TemplatesContract,
     /// Sequential index of proposal IDs grouped by status for paginated filtering.
     ProposalsByStatus(ProposalStatus, u32),
     /// Per-status proposal count used as the next write index.
@@ -551,7 +557,7 @@ impl GovernanceContract {
         admin.require_auth();
         env.storage()
             .persistent()
-            .set(&TEMPLATES, &templates_contract);
+            .set(&DataKey::TemplatesContract, &templates_contract);
     }
 
     /// Set the staking contract whose `get_stake` record supplies the
@@ -669,14 +675,13 @@ impl GovernanceContract {
         count = count.checked_add(1).expect("proposal overflow");
 
         if let ProposalAction::ExecuteCall(target, function, _) = &action {
-            if let Some(templates_contract) =
-                env.storage().persistent().get::<_, Address>(&TEMPLATES)
+            if let Some(templates_contract) = env
+                .storage()
+                .persistent()
+                .get::<_, Address>(&DataKey::TemplatesContract)
             {
-                let opt_hash: Option<BytesN<32>> = env.invoke_contract(
-                    &templates_contract,
-                    &Symbol::new(&env, "get_template_hash"),
-                    (target.clone(), function.clone()).into_val(&env),
-                );
+                let opt_hash = ProposalTemplatesClient::new(&env, &templates_contract)
+                    .get_template_hash(target, function);
 
                 if opt_hash.is_none() {
                     env.storage()
@@ -3115,6 +3120,12 @@ mod tests {
             &description_hash,
             &ProposalAction::ExecuteCall(target_id, fn_name, args),
         );
+        let is_custom: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CustomProposal(proposal_id))
+            .unwrap_or(false);
+        assert!(!is_custom, "governance should read the registered template");
 
         gov.vote(&voter, &proposal_id, &true);
         env.ledger().set_timestamp(env.ledger().timestamp() + 11);
