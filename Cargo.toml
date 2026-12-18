@@ -23,6 +23,7 @@ members = [
     "contracts/health_dashboard",
     "contracts/insurance",
     "contracts/interface_registry",
+    "contracts/ip_registry",
     "contracts/invariants",
     "contracts/isa",
     "contracts/kyc_registry",

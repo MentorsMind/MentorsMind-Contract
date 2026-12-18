@@ -1,6 +1,6 @@
 #![no_std]
 
-use shared::{compute_checksum, StakeRecord};
+use shared::{compute_checksum, pagination::{Pagination, MAX_PAGE_SIZE}, StakeRecord};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, xdr::ToXdr, Address, BytesN, Env,
     IntoVal, Symbol, Vec,
@@ -14,6 +14,9 @@ pub enum Error {
     NotInitialized = 2,
     Unauthorized = 3,
     CrossContractCallFailed = 4,
+    InvalidPage = 5,
+    SnapshotIncomplete = 6,
+    SnapshotAlreadyComplete = 7,
 }
 
 #[contracttype]
@@ -27,6 +30,10 @@ pub enum DataKey {
     Snapshot(u32, Address),   // (snapshot_id, voter)
     SnapshotTotalSupply(u32), // snapshot_id
     SnapshotChecksum(u32),    // snapshot_id
+    SnapshotStakerCount(u32),
+    SnapshotStakerIndex(u32, u32),
+    SnapshotPageProgress(u32),
+    SnapshotFinalized(u32),
 }
 
 #[contract]
@@ -54,22 +61,24 @@ impl SnapshotContract {
         Ok(())
     }
 
-    /// Records all staked MNT balances at current ledger and snapshots delegation state.
-    /// Only the admin configured at `initialize` may call this.
-    pub fn record_snapshot(
+    /// Records one bounded page of stakers. Pages must be submitted in order.
+    pub fn record_snapshot_page(
         env: Env,
-        caller: Address,
         snapshot_id: u32,
+        start_index: u32,
+        page_size: u32,
     ) -> Result<(), Error> {
-        caller.require_auth();
-
-        let admin: Address = env
+        Self::require_admin(&env)?;
+        if page_size == 0 {
+            return Err(Error::InvalidPage);
+        }
+        if env
             .storage()
             .persistent()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)?;
-        if caller != admin {
-            return Err(Error::Unauthorized);
+            .get::<_, bool>(&DataKey::SnapshotFinalized(snapshot_id))
+            .unwrap_or(false)
+        {
+            return Err(Error::SnapshotAlreadyComplete);
         }
 
         let staking_contract: Address = env
@@ -77,45 +86,67 @@ impl SnapshotContract {
             .persistent()
             .get(&DataKey::StakingContract)
             .ok_or(Error::NotInitialized)?;
-        let delegation_contract: Address = env
+        let stored_count: Option<u32> = env
             .storage()
             .persistent()
-            .get(&DataKey::DelegationContract)
-            .ok_or(Error::NotInitialized)?;
-
-        // 1. Get total supply at this snapshot
-        let total_supply: i128 = match env.try_invoke_contract::<i128, soroban_sdk::Error>(
-            &staking_contract,
-            &Symbol::new(&env, "get_total_staked"),
-            Vec::new(&env),
-        ) {
-            Ok(Ok(value)) => value,
-            _ => return Err(Error::CrossContractCallFailed),
-        };
-        env.storage()
-            .persistent()
-            .set(&DataKey::SnapshotTotalSupply(snapshot_id), &total_supply);
-
-        // 2. Get all stakers and record their balances
-        let stakers: Vec<Address> = match env
-            .try_invoke_contract::<Vec<Address>, soroban_sdk::Error>(
+            .get(&DataKey::SnapshotStakerCount(snapshot_id));
+        let staker_count = if let Some(count) = stored_count {
+            count
+        } else {
+            if start_index != 0 {
+                return Err(Error::InvalidPage);
+            }
+            let count: u32 = match env.try_invoke_contract::<u32, soroban_sdk::Error>(
                 &staking_contract,
-                &Symbol::new(&env, "get_stakers"),
+                &Symbol::new(&env, "get_staker_count"),
                 Vec::new(&env),
             ) {
-            Ok(Ok(value)) => value,
-            _ => return Err(Error::CrossContractCallFailed),
+                Ok(Ok(value)) => value,
+                _ => return Err(Error::CrossContractCallFailed),
+            };
+            let total_supply: i128 = match env.try_invoke_contract::<i128, soroban_sdk::Error>(
+                &staking_contract,
+                &Symbol::new(&env, "get_total_staked"),
+                Vec::new(&env),
+            ) {
+                Ok(Ok(value)) => value,
+                _ => return Err(Error::CrossContractCallFailed),
+            };
+            env.storage()
+                .persistent()
+                .set(&DataKey::SnapshotTotalSupply(snapshot_id), &total_supply);
+            env.storage()
+                .persistent()
+                .set(&DataKey::SnapshotStakerCount(snapshot_id), &count);
+            count
         };
 
-        let thirty_days_ledgers = 30 * 24 * 60 * 60 / 5; // Approx 5s per ledger
-        let mut staker_data: Vec<(Address, i128)> = Vec::new(&env);
+        let expected_start: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SnapshotPageProgress(snapshot_id))
+            .unwrap_or(0);
+        if start_index != expected_start || start_index > staker_count {
+            return Err(Error::InvalidPage);
+        }
 
-        for staker in stakers.iter() {
-            // Get stake record from the staking contract.
-            // StakeRecord is imported from the shared crate, so the XDR
-            // positional layout here is GUARANTEED to match what the
-            // staking contract emitted on get_stake - no silent tier
-            // corruption caused by mismatched field counts/types.
+        let (start, end) = Pagination::bounds(
+            staker_count,
+            start_index,
+            page_size.min(MAX_PAGE_SIZE),
+        );
+        let thirty_days_ledgers = 30 * 24 * 60 * 60 / 5;
+        for index in start..end {
+            let staker: Option<Address> = match env
+                .try_invoke_contract::<Option<Address>, soroban_sdk::Error>(
+                    &staking_contract,
+                    &Symbol::new(&env, "get_staker_at"),
+                    (index,).into_val(&env),
+                ) {
+                Ok(Ok(value)) => value,
+                _ => return Err(Error::CrossContractCallFailed),
+            };
+            let staker = staker.ok_or(Error::CrossContractCallFailed)?;
             let record: StakeRecord = match env
                 .try_invoke_contract::<StakeRecord, soroban_sdk::Error>(
                     &staking_contract,
@@ -125,47 +156,143 @@ impl SnapshotContract {
                 Ok(Ok(value)) => value,
                 _ => return Err(Error::CrossContractCallFailed),
             };
-            let key = DataKey::Snapshot(snapshot_id, staker.clone());
-            env.storage().persistent().set(&key, &record.amount);
-
-            // Auto-expire: extend TTL for 30 days
+            let balance_key = DataKey::Snapshot(snapshot_id, staker.clone());
             env.storage()
                 .persistent()
-                .extend_ttl(&key, thirty_days_ledgers, thirty_days_ledgers);
+                .set(&balance_key, &record.amount);
+            env.storage()
+                .persistent()
+                .extend_ttl(&balance_key, thirty_days_ledgers, thirty_days_ledgers);
+            env.storage()
+                .persistent()
+                .set(&DataKey::SnapshotStakerIndex(snapshot_id, index), &staker);
+            env.storage().persistent().extend_ttl(
+                &DataKey::SnapshotStakerIndex(snapshot_id, index),
+                thirty_days_ledgers,
+                thirty_days_ledgers,
+            );
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::SnapshotPageProgress(snapshot_id), &end);
+        env.storage().persistent().extend_ttl(
+            &DataKey::SnapshotPageProgress(snapshot_id),
+            thirty_days_ledgers,
+            thirty_days_ledgers,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::SnapshotStakerCount(snapshot_id),
+            thirty_days_ledgers,
+            thirty_days_ledgers,
+        );
+        Ok(())
+    }
 
-            staker_data.push_back((staker.clone(), record.amount));
+    /// Finalizes a fully paged snapshot and captures delegation state.
+    pub fn snapshot_complete(env: Env, snapshot_id: u32) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::SnapshotFinalized(snapshot_id))
+            .unwrap_or(false)
+        {
+            return Err(Error::SnapshotAlreadyComplete);
+        }
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SnapshotStakerCount(snapshot_id))
+            .ok_or(Error::NotInitialized)?;
+        let progress: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SnapshotPageProgress(snapshot_id))
+            .unwrap_or(0);
+        if progress != count {
+            return Err(Error::SnapshotIncomplete);
         }
 
-        // Compute checksum of staker data after reading and store under SnapshotChecksum
+        let mut staker_data: Vec<(Address, i128)> = Vec::new(&env);
+        for index in 0..count {
+            let staker: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::SnapshotStakerIndex(snapshot_id, index))
+                .ok_or(Error::SnapshotIncomplete)?;
+            let amount: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Snapshot(snapshot_id, staker.clone()))
+                .ok_or(Error::SnapshotIncomplete)?;
+            staker_data.push_back((staker, amount));
+        }
+
         let serialized = staker_data.to_xdr(&env);
         let checksum = compute_checksum(&env, &serialized);
-        let cs_key = DataKey::SnapshotChecksum(snapshot_id);
-        env.storage().persistent().set(&cs_key, &checksum);
+        let ttl = 30 * 24 * 60 * 60 / 5;
+        let checksum_key = DataKey::SnapshotChecksum(snapshot_id);
+        let supply_key = DataKey::SnapshotTotalSupply(snapshot_id);
+        env.storage().persistent().set(&checksum_key, &checksum);
         env.storage()
             .persistent()
-            .extend_ttl(&cs_key, thirty_days_ledgers, thirty_days_ledgers);
-
-        // Also extend TTL for total supply
-        let ts_key = DataKey::SnapshotTotalSupply(snapshot_id);
+            .extend_ttl(&checksum_key, ttl, ttl);
         env.storage()
             .persistent()
-            .extend_ttl(&ts_key, thirty_days_ledgers, thirty_days_ledgers);
+            .extend_ttl(&supply_key, ttl, ttl);
 
-        // 3. Snapshot delegation state for this proposal
+        let delegation_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DelegationContract)
+            .ok_or(Error::NotInitialized)?;
         match env.try_invoke_contract::<(), soroban_sdk::Error>(
             &delegation_contract,
             &Symbol::new(&env, "snapshot_delegations"),
             (snapshot_id,).into_val(&env),
         ) {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(Error::CrossContractCallFailed),
+            Ok(Ok(())) => {}
+            _ => return Err(Error::CrossContractCallFailed),
         }
+        env.storage()
+            .persistent()
+            .set(&DataKey::SnapshotFinalized(snapshot_id), &true);
+        Ok(())
+    }
+
+    pub fn is_snapshot_complete(env: Env, snapshot_id: u32) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SnapshotFinalized(snapshot_id))
+            .unwrap_or(false)
+    }
+
+    pub fn get_snapshot_progress(env: Env, snapshot_id: u32) -> (u32, u32) {
+        let progress = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SnapshotPageProgress(snapshot_id))
+            .unwrap_or(0);
+        let count = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SnapshotStakerCount(snapshot_id))
+            .unwrap_or(0);
+        (progress, count)
     }
 
     /// returns the voting power for a voter at a specific snapshot
     /// accounts for delegation state at snapshot time: if voter delegated away,
     /// returns 0; otherwise returns their staked balance
     pub fn get_voting_power(env: Env, snapshot_id: u32, voter: Address) -> Result<i128, Error> {
+        if !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::SnapshotFinalized(snapshot_id))
+            .unwrap_or(false)
+        {
+            return Err(Error::SnapshotIncomplete);
+        }
         let delegation_contract: Address = env
             .storage()
             .persistent()
@@ -223,24 +350,25 @@ impl SnapshotContract {
             None => return Ok(false),
         };
 
-        let staking_contract: Address =
-            match env.storage().persistent().get(&DataKey::StakingContract) {
-                Some(addr) => addr,
-                None => return Err(Error::NotInitialized),
-            };
-
-        let stakers: Vec<Address> = match env
-            .try_invoke_contract::<Vec<Address>, soroban_sdk::Error>(
-                &staking_contract,
-                &Symbol::new(&env, "get_stakers"),
-                Vec::new(&env),
-            ) {
-            Ok(Ok(value)) => value,
-            _ => return Err(Error::CrossContractCallFailed),
+        let count: u32 = match env
+            .storage()
+            .persistent()
+            .get(&DataKey::SnapshotStakerCount(snapshot_id))
+        {
+            Some(count) => count,
+            None => return Ok(false),
         };
 
         let mut staker_data: Vec<(Address, i128)> = Vec::new(&env);
-        for staker in stakers.iter() {
+        for index in 0..count {
+            let staker: Address = match env
+                .storage()
+                .persistent()
+                .get(&DataKey::SnapshotStakerIndex(snapshot_id, index))
+            {
+                Some(staker) => staker,
+                None => return Ok(false),
+            };
             let amount: i128 = match env
                 .storage()
                 .persistent()
@@ -256,6 +384,18 @@ impl SnapshotContract {
         let computed = compute_checksum(&env, &serialized);
 
         Ok(computed == stored_checksum)
+    }
+}
+
+impl SnapshotContract {
+    fn require_admin(env: &Env) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        admin.require_auth();
+        Ok(())
     }
 }
 
@@ -298,6 +438,12 @@ mod test {
                 .persistent()
                 .get(&symbol_short!("STAKERS"))
                 .unwrap_or_else(|| Vec::new(&env))
+        }
+        pub fn get_staker_count(env: Env) -> u32 {
+            Self::get_stakers(env).len()
+        }
+        pub fn get_staker_at(env: Env, index: u32) -> Option<Address> {
+            Self::get_stakers(env).get(index)
         }
         pub fn set_stakers(env: Env, stakers: Vec<Address>) {
             env.storage()
@@ -384,6 +530,23 @@ mod test {
         }
     }
 
+    fn record_snapshot_in_pages(
+        client: &SnapshotContractClient,
+        snapshot_id: u32,
+        staker_count: u32,
+        page_size: u32,
+    ) {
+        let mut start_index = 0;
+        if staker_count == 0 {
+            client.record_snapshot_page(&snapshot_id, &0, &page_size);
+        }
+        while start_index < staker_count {
+            client.record_snapshot_page(&snapshot_id, &start_index, &page_size);
+            start_index = start_index.saturating_add(page_size.min(MAX_PAGE_SIZE));
+        }
+        client.snapshot_complete(&snapshot_id);
+    }
+
     #[test]
     fn test_snapshot_logic() {
         let env = Env::default();
@@ -407,7 +570,7 @@ mod test {
         staking.set_stake(&voter2, &600);
 
         // Record snapshot 1
-        client.record_snapshot(&admin, &1);
+        record_snapshot_in_pages(&client, 1, 2, 1);
 
         assert_eq!(client.get_total_supply_at(&1), 1000);
         assert_eq!(client.get_voting_power(&1, &voter1), 400);
@@ -421,7 +584,7 @@ mod test {
         assert_eq!(client.get_voting_power(&1, &voter1), 400);
 
         // Record snapshot 2
-        client.record_snapshot(&admin, &2);
+        record_snapshot_in_pages(&client, 2, 2, 1);
         assert_eq!(client.get_voting_power(&2, &voter1), 900);
     }
 
@@ -477,7 +640,7 @@ mod test {
 
         // --- Record snapshot. Snapshot deserializes StakeRecord via shared
         // crate type and stores voting power.
-        client.record_snapshot(&admin, &1);
+        record_snapshot_in_pages(&client, 1, 4, 2);
 
         // --- Voting power must equal the raw amount (snapshot stores amount,
         // not tier directly). But to validate the tier bytes were decoded
@@ -654,7 +817,7 @@ mod test {
         staking.set_stake(&voter2, &600);
 
         // Record snapshot 1
-        client.record_snapshot(&admin, &1);
+        record_snapshot_in_pages(&client, 1, 2, 1);
 
         // Check that snapshot integrity verification passes
         assert!(client.verify_snapshot_integrity(&1));
@@ -698,15 +861,14 @@ mod test {
         let snapshot_id = env.register_contract(None, SnapshotContract);
         let client = SnapshotContractClient::new(&env, &snapshot_id);
 
-        // Contract was never initialized; record_snapshot must return
+        // Contract was never initialized; record_snapshot_page must return
         // Error::NotInitialized (admin lookup fails before any auth check).
-        let caller = Address::generate(&env);
-        let res = client.try_record_snapshot(&caller, &1);
+        let res = client.try_record_snapshot_page(&1, &0, &1);
         assert_eq!(res, Err(Ok(Error::NotInitialized)));
     }
 
     #[test]
-    fn test_error_unauthorized() {
+    fn test_error_invalid_page_order() {
         let env = Env::default();
         env.mock_all_auths();
 
@@ -718,11 +880,48 @@ mod test {
         let admin = Address::generate(&env);
         client.initialize(&admin, &staking_id, &delegation_id);
 
-        // A caller that is not the configured admin must be rejected with
-        // Error::Unauthorized, regardless of mock_all_auths() passing the
-        // signature-level auth check.
-        let intruder = Address::generate(&env);
-        let res = client.try_record_snapshot(&intruder, &1);
-        assert_eq!(res, Err(Ok(Error::Unauthorized)));
+        let res = client.try_record_snapshot_page(&1, &1, &1);
+        assert_eq!(res, Err(Ok(Error::InvalidPage)));
+    }
+
+    #[test]
+    fn test_snapshot_pages_finalize_only_after_all_stakers() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let snapshot_id = env.register_contract(None, SnapshotContract);
+        let staking_id = env.register_contract(None, MockStaking);
+        let delegation_id = env.register_contract(None, MockDelegation);
+        let client = SnapshotContractClient::new(&env, &snapshot_id);
+        let staking = MockStakingClient::new(&env, &staking_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &staking_id, &delegation_id);
+
+        let stakers = [
+            Address::generate(&env),
+            Address::generate(&env),
+            Address::generate(&env),
+        ];
+        staking.set_total_staked(&600);
+        staking.set_stakers(&Vec::from_array(&env, stakers.clone()));
+        for (index, staker) in stakers.iter().enumerate() {
+            staking.set_stake(staker, &((index as i128 + 1) * 100));
+        }
+
+        client.record_snapshot_page(&7, &0, &2);
+        assert_eq!(client.get_snapshot_progress(&7), (2, 3));
+        assert!(!client.is_snapshot_complete(&7));
+        assert_eq!(
+            client.try_snapshot_complete(&7),
+            Err(Ok(Error::SnapshotIncomplete))
+        );
+
+        client.record_snapshot_page(&7, &2, &2);
+        client.snapshot_complete(&7);
+        assert!(client.is_snapshot_complete(&7));
+        assert_eq!(client.get_snapshot_balance(&7, &stakers[0]), 100);
+        assert_eq!(client.get_snapshot_balance(&7, &stakers[1]), 200);
+        assert_eq!(client.get_snapshot_balance(&7, &stakers[2]), 300);
+        assert_eq!(client.get_total_supply_at(&7), 600);
+        assert!(client.verify_snapshot_integrity(&7));
     }
 }

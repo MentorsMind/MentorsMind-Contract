@@ -75,12 +75,6 @@ On-chain mentor verification registry for the MentorsMind platform, managing cre
 | `Admin` | Admin address |
 | `Verification(Address)` | Verification record (credential hash, timestamps, active flag, grace) |
 | `Tier(Address)` | Mentor tier level |
-| `IPRecord(Symbol)` | IP record by IP ID |
-| `ContentOwnership(Symbol)` | Content ownership by content ID |
-| `IPUsage(Symbol, Address)` | IP usage by IP ID and user |
-| `InfringementCase(Symbol)` | Infringement case by case ID |
-| `TakedownRequest(Symbol)` | Takedown request by request ID |
-| `RecoveryAction(Symbol)` | Recovery action by action ID |
 | `GracePeriod` | Global grace period in seconds |
 | `CertificationAuthority(Address)` | Authority record (registered at, reputation, active) |
 | `RevokedCredential(BytesN<32>)` | Revoked-credential flag |

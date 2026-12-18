@@ -424,12 +424,20 @@ impl KycRegistry {
         new_expiry: u64,
     ) {
         Self::require_operator(&env, &operator);
-        let provider_hash = env
+        let previous_record = env
             .storage()
             .persistent()
-            .get::<_, KycRecord>(&DataKey::Kyc(user.clone()))
-            .map(|record| record.kyc_provider_hash)
+            .get::<_, KycRecord>(&DataKey::Kyc(user.clone()));
+        let provider_hash = previous_record
+            .as_ref()
+            .map(|record| record.kyc_provider_hash.clone())
             .unwrap_or_else(|| BytesN::from_array(&env, &[0; 32]));
+
+        if let Some(record) = previous_record {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ExpiryIndex(record.expiry, user.clone()));
+        }
 
         let record = KycRecord {
             level: new_level,

@@ -792,6 +792,13 @@ impl SessionRegistry {
         result
     }
 
+    pub fn get_sessions_by_mentor_count(env: Env, mentor: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MentorSessionCount(mentor))
+            .unwrap_or(0)
+    }
+
     /// Get paginated session IDs for a learner.
     pub fn get_sessions_by_learner_page(
         env: Env,

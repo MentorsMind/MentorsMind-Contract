@@ -1,6 +1,7 @@
 #![no_std]
 
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec};
+use shared::pagination::Pagination;
 
 /// How long a deregistration waits before it may be finalized (#1432).
 pub const DEREGISTER_COOLDOWN_SECS: u64 = 48 * 3600;
@@ -311,6 +312,38 @@ impl InterfaceRegistryContract {
         result
     }
 
+    pub fn get_interface_count(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get::<_, Vec<Symbol>>(&DataKey::InterfaceIds)
+            .map(|ids| ids.len())
+            .unwrap_or(0)
+    }
+
+    pub fn list_interfaces_page(env: Env, offset: u32, limit: u32) -> Vec<InterfaceEntry> {
+        let mut result = Vec::new(&env);
+        let ids: Vec<Symbol> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::InterfaceIds)
+            .unwrap_or_else(|| Vec::new(&env));
+        let (start, end) = Pagination::bounds(ids.len(), offset, limit);
+        for index in start..end {
+            let interface_id = ids.get(index).expect("Index out of range");
+            let data: InterfaceData = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Interface(interface_id.clone()))
+                .expect("Interface not found");
+            result.push_back(InterfaceEntry {
+                interface_id,
+                contract: data.contract,
+                version: data.version,
+            });
+        }
+        result
+    }
+
     pub fn register_yield_contract(env: Env, contract: Address, version: u32) -> Result<(), Error> {
         Self::register_interface(
             env.clone(),
@@ -551,6 +584,10 @@ mod tests {
 
         let list = registry.list_interfaces();
         assert_eq!(list.len(), 2);
+        assert_eq!(registry.get_interface_count(), 2);
+        assert_eq!(registry.list_interfaces_page(&0, &1).len(), 1);
+        assert_eq!(registry.list_interfaces_page(&1, &1).len(), 1);
+        assert!(registry.list_interfaces_page(&2, &1).is_empty());
 
         let mut interface_names: Vec<Symbol> = Vec::new(&env);
         for item in list.iter() {

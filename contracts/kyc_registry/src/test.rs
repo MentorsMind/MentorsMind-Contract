@@ -159,6 +159,24 @@ fn test_renew_kyc_updates_expiry_and_clears_alert() {
     assert_eq!(client.get_kyc_expiry(&user), Some(5000));
     assert!(!client.get_expiry_alert(&user));
     assert_eq!(client.get_kyc_level(&user), KycLevel::Enhanced);
+    let old_index_exists = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .has(&DataKey::ExpiryIndex(1000, user.clone()))
+    });
+    let new_index_exists = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .has(&DataKey::ExpiryIndex(5000, user.clone()))
+    });
+    assert!(!old_index_exists);
+    assert!(new_index_exists);
+    assert!(!client
+        .get_expiring_kyc(&1000, &0, &MAX_PAGE_SIZE)
+        .contains(&user));
+    assert!(client
+        .get_expiring_kyc(&5000, &0, &MAX_PAGE_SIZE)
+        .contains(&user));
 }
 
 #[test]
