@@ -75,6 +75,11 @@ pub struct EscrowRecord {
     pub quoted_token_amount: i128,
     pub send_asset: Address,
     pub dest_asset: Address,
+    /// Number of sessions the escrow amount is divided across.
     pub total_sessions: u32,
+    /// Sessions paid out individually. The escrow contract increments this only
+    /// in `release_partial` and `batch_release`. Other release paths leave it
+    /// unchanged, so a `Released` escrow can have
+    /// `sessions_completed < total_sessions`; check `status` as well.
     pub sessions_completed: u32,
 }
