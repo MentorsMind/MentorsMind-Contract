@@ -533,6 +533,10 @@ pub enum DataKey {
     /// Number of low-fee sessions released for a mentor/learner pair.
     LowFeeSessionCount(Address, Address),
     /// Payment audit trail for a given escrow.
+    ///
+    /// Not cleaned up: entries stay in persistent storage after the escrow
+    /// reaches `Released`, `Refunded` or `Resolved`. Nothing in this contract
+    /// removes them or lowers their TTL, and no archival event is emitted.
     PaymentAudit(u64),
 }
 
