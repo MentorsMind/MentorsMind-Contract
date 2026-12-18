@@ -375,3 +375,15 @@ pub fn is_checkpoint_finalized(
 pub fn should_create_checkpoint(current_epoch: u64) -> bool {
     current_epoch % CHECKPOINT_INTERVAL_EPOCHS == 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::compute_quorum_threshold;
+
+    #[test]
+    fn quorum_threshold_for_typical_validator_set_sizes() {
+        assert_eq!(compute_quorum_threshold(4), 3);
+        assert_eq!(compute_quorum_threshold(7), 5);
+        assert_eq!(compute_quorum_threshold(10), 7);
+    }
+}
