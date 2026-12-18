@@ -192,3 +192,29 @@ pub fn compute_privacy_intervention(
         isolated_at: if isolate { env.ledger().timestamp() } else { 0 },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    #[test]
+    fn consent_is_accepted_before_expiry_and_denied_at_expiry() {
+        let env = Env::default();
+        let consent = ConsentRecord {
+            subject: Address::generate(&env),
+            purpose: Symbol::new(&env, "scheduling"),
+            granted_fields: FIELD_IDENTITY,
+            granted_at: 100,
+            expires_at: 200,
+        };
+
+        let before = check_access(&consent, FIELD_IDENTITY, 199);
+        assert!(before.allowed);
+        assert_eq!(before.allowed_fields, FIELD_IDENTITY);
+
+        let at_expiry = check_access(&consent, FIELD_IDENTITY, 200);
+        assert!(!at_expiry.allowed);
+        assert_eq!(at_expiry.denied_fields, FIELD_IDENTITY);
+    }
+}
