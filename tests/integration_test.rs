@@ -41,6 +41,9 @@ struct Fixture<'a> {
     escrow: EscrowContractClient<'a>,
     escrow_id: Address,
     verif: VerificationContractClient<'a>,
+    /// Kept for fixture completeness. No test reads this field after `new`,
+    /// which initializes the contracts with the local `admin` value, so the
+    /// `dead_code` suppression is currently needed.
     #[allow(dead_code)]
     admin: Address,
     mentor: Address,
