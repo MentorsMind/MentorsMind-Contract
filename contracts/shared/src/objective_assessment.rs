@@ -2,6 +2,10 @@
 //!
 //! Provides standardized assessment frameworks to prevent grade inflation through
 //! calibrated grading rubrics, peer review validation, and statistical analysis.
+//!
+//! Status: this module is not declared in `lib.rs`, so it is not part of the
+//! compiled crate. No contract can use these types, and the tests in this file
+//! do not run.
 
 use soroban_sdk::{contracttype, Address, Env, Symbol, Vec, Map};
 
