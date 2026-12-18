@@ -101,8 +101,8 @@ pub enum DataKey {
 }
 
 /// Maximum length of the rolling per-(accessor,subject) access log kept for
-/// exploitation scoring.
-const ACCESS_LOG_CAP: u32 = 20;
+/// exploitation scoring. Capped at 100 to bound storage.
+const MAX_ACCESS_LOG_ENTRIES: u32 = 100;
 
 /// Alerts are raised once expiry is within this window (30 days).
 const EXPIRY_ALERT_WINDOW: u64 = 30 * 24 * 60 * 60;
@@ -623,7 +623,7 @@ impl KycRegistry {
         let log_key = DataKey::AccessLog(accessor, subject.clone());
         let mut log: Vec<u64> = env.storage().persistent().get(&log_key).unwrap_or(Vec::new(&env));
         log.push_back(now);
-        while log.len() > ACCESS_LOG_CAP {
+        while log.len() as u32 > MAX_ACCESS_LOG_ENTRIES {
             log.remove(0);
         }
         env.storage().persistent().set(&log_key, &log);
@@ -765,7 +765,7 @@ impl KycRegistry {
             let log_key = DataKey::LearnerLeakLog(subject.clone());
             let mut log: Vec<u64> = env.storage().persistent().get(&log_key).unwrap_or(Vec::new(&env));
             log.push_back(env.ledger().timestamp());
-            while log.len() > ACCESS_LOG_CAP {
+            while log.len() as u32 > MAX_ACCESS_LOG_ENTRIES {
                 log.remove(0);
             }
             env.storage().persistent().set(&log_key, &log);
