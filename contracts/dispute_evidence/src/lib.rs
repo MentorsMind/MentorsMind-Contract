@@ -1140,6 +1140,15 @@ impl DisputeEvidenceContract {
         Ok(())
     }
 
+    /// Picks an appeal arbitrator other than `original_arbitrator`.
+    ///
+    /// The configured governance contract is trusted as the arbitrator
+    /// registry. This contract does not itself check an `ARBITRATOR` role: any
+    /// address returned by `select_arbitrator`, or listed by
+    /// `list_arbitrators_page`, is accepted as long as it differs from the
+    /// original arbitrator. The list is scanned only when `select_arbitrator`
+    /// returns the original one, and `NoAlternativeArbitrator` is returned if
+    /// no other address is found.
     fn select_appeal_arbitrator(
         env: &Env,
         governance: &Address,
