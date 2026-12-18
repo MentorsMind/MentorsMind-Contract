@@ -30,6 +30,25 @@ A factory contract for deploying isolated escrow instances using the minimal pro
 
 - `get_escrow_count() -> u64` - Get total number of deployed escrows
 
+## Health Dashboard Reporting
+
+The health dashboard is optional. `initialize` does not take a dashboard address; the admin registers one afterwards with `set_health_dashboard(health_dashboard)`. Calling it again replaces the address.
+
+While a dashboard is registered, each completed deployment calls its `record_metric` function with:
+
+| Field | Value |
+|-------|-------|
+| `name` | `escrow_created` |
+| `category` | `Throughput` |
+| `value` | Total escrows deployed by this factory, including this one |
+
+Things to know:
+
+- With no dashboard registered, deployment proceeds and nothing is reported. Escrows deployed before registration are not reported retroactively, although they are included in later `value` totals.
+- A high-value session is reported when `approve_high_value_session` deploys it, not when `deploy_escrow` queues it for approval.
+- The report is a direct cross-contract call. If it fails, for example because the registered address is not a health dashboard, the whole deployment fails.
+- Only escrow creation is reported.
+
 ## Data Structures
 
 ### EscrowInfo
