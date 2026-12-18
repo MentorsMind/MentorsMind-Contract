@@ -48,6 +48,11 @@ impl MockSnapshot {
     }
 }
 
+/// Delegation stub with no delegations: delegated power is always 0.
+///
+/// The `vote` benchmark therefore includes the cost of the cross-contract call
+/// for delegated power, but not of resolving a delegation chain. Its figures
+/// should not be read as the cost of a delegated vote.
 #[contract]
 pub struct MockDelegation;
 
