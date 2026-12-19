@@ -195,17 +195,12 @@ fn test_estimate_release_escrow_cost_within_tolerance_of_actual() {
     f.client().release_funds(&f.learner, &id);
     let actual = f.env.budget().cpu_instruction_cost();
 
-    let diff = if actual > estimate.base_instructions {
-        actual - estimate.base_instructions
-    } else {
-        estimate.base_instructions - actual
-    };
-    let tolerance = actual / 5;
     assert!(
-        diff <= tolerance,
-        "estimate {} vs actual {} exceeds 20% tolerance",
+        GasEstimate::is_accurate(estimate.base_instructions, actual),
+        "estimate {} vs actual {} exceeds {} bps tolerance",
         estimate.base_instructions,
-        actual
+        actual,
+        GasEstimate::DEFAULT_TOLERANCE_BPS
     );
 }
 
@@ -272,17 +267,12 @@ fn test_estimate_governance_vote_cost_within_tolerance_of_actual() {
     gov.vote(&voter, &proposal_id, &true);
     let actual = env.budget().cpu_instruction_cost();
 
-    let diff = if actual > estimate.base_instructions {
-        actual - estimate.base_instructions
-    } else {
-        estimate.base_instructions - actual
-    };
-    let tolerance = actual / 5;
     assert!(
-        diff <= tolerance,
-        "estimate {} vs actual {} exceeds 20% tolerance",
+        GasEstimate::is_accurate(estimate.base_instructions, actual),
+        "estimate {} vs actual {} exceeds {} bps tolerance",
         estimate.base_instructions,
-        actual
+        actual,
+        GasEstimate::DEFAULT_TOLERANCE_BPS
     );
 }
 
@@ -345,6 +335,7 @@ fn test_shared_gas_estimate_constants_are_sensible() {
     assert!(GasEstimate::DEFAULT_PER_STORAGE_OP_INSTRUCTIONS > 0);
     assert!(GasEstimate::DEFAULT_PER_CROSS_CALL_INSTRUCTIONS > 0);
     assert!(GasEstimate::DEFAULT_TOLERANCE_BPS > 0);
+    assert_eq!(GasEstimate::DEFAULT_TOLERANCE_BPS, 1_000);
     assert!(GasEstimate::DEFAULT_TOLERANCE_BPS <= 10_000);
 }
 
@@ -353,6 +344,8 @@ fn test_gas_estimate_within_tolerance_helper() {
     assert!(GasEstimate::within_tolerance(100, 100, 1000));
     assert!(GasEstimate::within_tolerance(100, 110, 1000)); // 10% diff, 10% tolerance
     assert!(!GasEstimate::within_tolerance(100, 111, 1000)); // 11% diff, 10% tolerance
+    assert!(GasEstimate::is_accurate(100, 110));
+    assert!(!GasEstimate::is_accurate(100, 111));
     assert!(GasEstimate::within_tolerance(0, 0, 1000));
     assert!(!GasEstimate::within_tolerance(0, 10, 1000));
     assert!(!GasEstimate::within_tolerance(10, 0, 1000));
