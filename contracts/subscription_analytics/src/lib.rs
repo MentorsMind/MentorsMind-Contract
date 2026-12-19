@@ -315,6 +315,13 @@ impl SubscriptionAnalytics {
 
     /// Record an escrow completion for analytics tracking (#468).
     pub fn record_escrow(env: Env, volume: i128, duration_secs: u64, disputed: bool) {
+        let sub_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SubContract)
+            .expect("Not initialized");
+        sub_contract.require_auth();
+
         let count: u32 = env.storage().persistent().get(&DataKey::EscrowCount).unwrap_or(0);
         let total_vol: i128 = env
             .storage()
