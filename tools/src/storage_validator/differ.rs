@@ -117,9 +117,10 @@ pub fn diff_with_threshold(
         to_sha: current.sha.clone(),
         is_safe: breaking_count == 0,
         breaking_count,
-        warning_count,
+        warning_count: warning_count + current.diagnostics.len(),
         compatible_count,
         diffs,
+        diagnostics: current.diagnostics.clone(),
     }
 }
 
@@ -483,6 +484,7 @@ mod tests {
                     fields: vec![FieldDef { name: "x".into(), ty: "u64".into() }],
                 }],
             }],
+            diagnostics: vec![],
         }
     }
 

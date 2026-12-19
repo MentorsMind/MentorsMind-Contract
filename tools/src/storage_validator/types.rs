@@ -86,6 +86,17 @@ pub struct SchemaSnapshot {
     pub sha: String,
     /// One entry per scanned contract.
     pub contracts: Vec<ContractSchema>,
+    /// Scan-time diagnostics for contracts that cannot be schema-checked.
+    #[serde(default)]
+    pub diagnostics: Vec<SchemaDiagnostic>,
+}
+
+/// A scanner diagnostic that should be surfaced to the operator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaDiagnostic {
+    pub code: String,
+    pub contract: String,
+    pub description: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +154,9 @@ pub struct MigrationReport {
     pub from_sha: String,
     pub to_sha: String,
     pub diffs: Vec<SchemaDiff>,
+    /// Diagnostics carried forward from the current snapshot.
+    #[serde(default)]
+    pub diagnostics: Vec<SchemaDiagnostic>,
     pub breaking_count: usize,
     pub warning_count: usize,
     pub compatible_count: usize,

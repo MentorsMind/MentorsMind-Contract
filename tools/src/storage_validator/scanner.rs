@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use crate::parser::{parse_file, parse_source};
-use crate::types::{ContractSchema, SchemaSnapshot};
+use crate::types::{ContractSchema, SchemaDiagnostic, SchemaSnapshot};
+
+const WARN_NO_SCHEMA: &str = "WARN_NO_SCHEMA";
 
 /// Directories to skip during workspace scanning.
 const SKIP_DIRS: &[&str] = &[
@@ -24,7 +26,7 @@ const SKIP_DIRS: &[&str] = &[
 
 /// Scan `workspace_root` recursively for contracts and build a snapshot.
 pub fn scan_workspace(workspace_root: &Path, version: &str) -> SchemaSnapshot {
-    let contracts = find_contracts(workspace_root);
+    let (contracts, diagnostics) = find_contracts(workspace_root);
 
     let sha = env::var("GITHUB_SHA").unwrap_or_else(|_| "local".into());
     let ref_name = env::var("GITHUB_REF_NAME").unwrap_or_else(|_| "local".into());
@@ -36,11 +38,13 @@ pub fn scan_workspace(workspace_root: &Path, version: &str) -> SchemaSnapshot {
         ref_name,
         sha,
         contracts,
+        diagnostics,
     }
 }
 
-fn find_contracts(root: &Path) -> Vec<ContractSchema> {
+fn find_contracts(root: &Path) -> (Vec<ContractSchema>, Vec<SchemaDiagnostic>) {
     let mut schemas = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut dirs_to_visit = vec![root.to_path_buf()];
 
     while let Some(dir) = dirs_to_visit.pop() {
@@ -56,8 +60,42 @@ fn find_contracts(root: &Path) -> Vec<ContractSchema> {
                 continue;
             }
 
-            if let Some(schema) = try_parse_contract(&dir, &cargo_toml) {
-                schemas.push(schema);
+            let schema = try_parse_contract(&dir, &cargo_toml);
+            let sources = rust_sources(&dir.join("src"));
+            let source_contents: Vec<String> = sources
+                .iter()
+                .filter_map(|path| match fs::read_to_string(path) {
+                    Ok(source) => Some(source),
+                    Err(error) => {
+                        eprintln!("  ⚠️  Failed to read {}: {}", path.display(), error);
+                        None
+                    }
+                })
+                .collect();
+            let is_contract = schema.is_some()
+                || source_contents
+                    .iter()
+                    .any(|source| source.contains("#[contract]") || source.contains("#[contractimpl]"));
+            let has_registered_schema = source_contents
+                .iter()
+                .any(|source| source.contains("register_storage_schema"));
+
+            if is_contract && !has_registered_schema {
+                if let Some(contract) = extract_package_name(&cargo_toml) {
+                    diagnostics.push(SchemaDiagnostic {
+                        code: WARN_NO_SCHEMA.to_string(),
+                        description: format!(
+                            "Contract `{contract}` has no registered StorageLayoutSchema; storage changes cannot be validated."
+                        ),
+                        contract,
+                    });
+                }
+            }
+
+            if is_contract {
+                if let Some(schema) = schema {
+                    schemas.push(schema);
+                }
                 // Don't recurse into crate subdirectories — only the crate root matters.
                 continue;
             }
@@ -82,7 +120,8 @@ fn find_contracts(root: &Path) -> Vec<ContractSchema> {
 
     // Sort for stable output.
     schemas.sort_by(|a, b| a.contract.cmp(&b.contract));
-    schemas
+    diagnostics.sort_by(|a, b| a.contract.cmp(&b.contract));
+    (schemas, diagnostics)
 }
 
 /// Attempt to parse a contract crate rooted at `dir`.
@@ -309,7 +348,33 @@ mod tests {
             ref_name: "main".into(),
             sha: "sha".into(),
             contracts: vec![schema],
+            diagnostics: vec![],
         }
+    }
+
+    #[test]
+    fn warns_for_contract_without_registered_storage_schema() {
+        let root = env::temp_dir().join(format!("mm-scanner-{}-no-schema", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"stub-contract\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[contract]\npub struct StubContract;\n",
+        )
+        .unwrap();
+
+        let snapshot = scan_workspace(&root, "v1");
+        assert_eq!(snapshot.diagnostics.len(), 1);
+        assert_eq!(snapshot.diagnostics[0].code, WARN_NO_SCHEMA);
+        assert_eq!(snapshot.diagnostics[0].contract, "stub-contract");
+        assert!(snapshot.contracts.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
