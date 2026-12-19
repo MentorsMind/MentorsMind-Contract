@@ -255,6 +255,19 @@ mod tests {
         let history = Vec::from_array(&env, [true, true]);
         assert!(protect_arbitration_fairness(&history).fair);
     }
+
+    #[test]
+    fn bias_is_flagged_from_exactly_the_ratio_threshold() {
+        let env = Env::default();
+
+        let below = Vec::from_array(&env, [true, true, true, false]);
+        assert!(protect_arbitration_fairness(&below).fair);
+
+        let at = Vec::from_array(&env, [true, true, true, true, false]);
+        let result = protect_arbitration_fairness(&at);
+        assert_eq!(result.one_sided_ratio_bps, ARBITRATION_BIAS_RATIO_BPS_THRESHOLD);
+        assert!(!result.fair);
+    }
 }
 
 // ---------------------------------------------------------------------------

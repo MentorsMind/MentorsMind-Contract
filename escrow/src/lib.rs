@@ -524,6 +524,11 @@ pub enum DataKey {
     // -----------------------------------------------------------------------
     /// Timestamps of dispute-related actions (open, resolution attempts)
     /// for a given escrow, used for payment-timing manipulation detection.
+    ///
+    /// Bounded: `_log_dispute_action` keeps the newest 20 entries and evicts
+    /// the oldest. `resolve_dispute_secure` reads the first entry as the time
+    /// the dispute was opened, so once eviction has happened that value is
+    /// later than the original opening.
     DisputeActionLog(u64),
     /// Number of evidence items on record for a given escrow, mirrored
     /// from the dispute-evidence contract when a secure resolution is
