@@ -20,6 +20,10 @@ pub enum Error {
     SupplyCapExceeded = 6,
     AnnualCapExceeded = 7,
     InvalidCapBps = 8,
+    GovernanceRequired = 10,
+    GovernanceNotSet = 11,
+    ProposalNotExecuted = 12,
+    ProposalAlreadyUsed = 13,
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +103,10 @@ pub enum DataKey {
     AnnualMintCapBps,
     /// Pending governance change to the annual mint cap.
     AnnualCapProposal,
+    /// Governance contract used to validate admin-to-self mint proposals.
+    GovernanceContract,
+    /// Governance proposal ids already consumed by a self-mint.
+    UsedMintProposal(u32),
 }
 
 const SUPPLY_CAP: i128 = 100_000_000 * 10_000_000; // 100M with 7 decimals
@@ -224,7 +232,71 @@ impl MNTToken {
     /// - Caller fails authorization check
     /// - Amount is not positive
     /// - Minting would exceed supply cap
+    ///
+    /// Minting to the admin's own address is rejected here with
+    /// `Error::GovernanceRequired`; use `mint_with_proposal` with an executed
+    /// governance proposal instead.
     pub fn mint(env: Env, to: Address, amount: i128) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        admin.require_auth();
+
+        if to == admin {
+            panic_with_error!(&env, Error::GovernanceRequired);
+        }
+
+        Self::do_mint(env, to, amount);
+    }
+
+    /// Set the governance contract used to validate self-mint proposals (admin only).
+    pub fn set_governance_contract(env: Env, admin: Address, governance: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .persistent()
+            .set(&DataKey::GovernanceContract, &governance);
+    }
+
+    /// Mint with a completed governance proposal (admin only).
+    ///
+    /// Required when the recipient is the admin. The proposal must be executed
+    /// in the governance contract and can only be used once.
+    pub fn mint_with_proposal(env: Env, to: Address, amount: i128, proposal_id: u32) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        admin.require_auth();
+
+        let used_key = DataKey::UsedMintProposal(proposal_id);
+        if env.storage().persistent().has(&used_key) {
+            panic_with_error!(&env, Error::ProposalAlreadyUsed);
+        }
+        let governance: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::GovernanceContract)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::GovernanceNotSet));
+        let executed = match env.try_invoke_contract::<bool, soroban_sdk::Error>(
+            &governance,
+            &Symbol::new(&env, "is_proposal_executed"),
+            (proposal_id,).into_val(&env),
+        ) {
+            Ok(Ok(v)) => v,
+            _ => false,
+        };
+        if !executed {
+            panic_with_error!(&env, Error::ProposalNotExecuted);
+        }
+        env.storage().persistent().set(&used_key, &true);
+
+        Self::do_mint(env, to, amount);
+    }
+
+    fn do_mint(env: Env, to: Address, amount: i128) {
         let admin: Address = env
             .storage()
             .persistent()
@@ -880,6 +952,78 @@ mod test {
         let transfer_data = TransferEventData::try_from_val(&env, &last_event.2).unwrap();
         assert_eq!(transfer_data.to, user2.clone());
         assert_eq!(transfer_data.amount, 300);
+    }
+
+    #[contract]
+    pub struct MockGovernance;
+
+    #[contractimpl]
+    impl MockGovernance {
+        /// Proposal 1 is executed; everything else is not.
+        pub fn is_proposal_executed(_env: Env, id: u32) -> bool {
+            id == 1 || id == 2
+        }
+    }
+
+    fn setup_with_governance(env: &Env) -> (MNTTokenClient<'_>, Address) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let contract_id = env.register(MNTToken, ());
+        let client = MNTTokenClient::new(env, &contract_id);
+        client.initialize(&admin);
+        let gov = env.register(MockGovernance, ());
+        client.set_governance_contract(&admin, &gov);
+        (client, admin)
+    }
+
+    #[test]
+    fn test_mint_to_admin_without_proposal_fails() {
+        let env = Env::default();
+        let (client, admin) = setup_with_governance(&env);
+
+        let result = client.try_mint(&admin, &100);
+        assert_eq!(result, Err(Ok(Error::GovernanceRequired)));
+        assert_eq!(client.balance(&admin), 0);
+    }
+
+    #[test]
+    fn test_mint_to_admin_with_executed_proposal_succeeds() {
+        let env = Env::default();
+        let (client, admin) = setup_with_governance(&env);
+
+        client.mint_with_proposal(&admin, &100, &1);
+        assert_eq!(client.balance(&admin), 100);
+    }
+
+    #[test]
+    fn test_mint_to_admin_with_unexecuted_proposal_fails() {
+        let env = Env::default();
+        let (client, admin) = setup_with_governance(&env);
+
+        let result = client.try_mint_with_proposal(&admin, &100, &99);
+        assert_eq!(result, Err(Ok(Error::ProposalNotExecuted)));
+        assert_eq!(client.balance(&admin), 0);
+    }
+
+    #[test]
+    fn test_mint_proposal_cannot_be_reused() {
+        let env = Env::default();
+        let (client, admin) = setup_with_governance(&env);
+
+        client.mint_with_proposal(&admin, &100, &2);
+        let result = client.try_mint_with_proposal(&admin, &100, &2);
+        assert_eq!(result, Err(Ok(Error::ProposalAlreadyUsed)));
+        assert_eq!(client.balance(&admin), 100);
+    }
+
+    #[test]
+    fn test_mint_to_other_recipient_needs_no_proposal() {
+        let env = Env::default();
+        let (client, _admin) = setup_with_governance(&env);
+        let user = Address::generate(&env);
+
+        client.mint(&user, &50);
+        assert_eq!(client.balance(&user), 50);
     }
 
     #[test]
