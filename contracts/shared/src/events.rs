@@ -310,6 +310,11 @@ pub fn evt_gov_arb_registered(env: &Env)    -> Symbol { Symbol::new(env, "arb_re
 pub fn evt_gov_arb_unregistered(env: &Env)  -> Symbol { Symbol::new(env, "arb_unreg") }
 pub fn evt_gov_appeal_submitted(env: &Env)  -> Symbol { Symbol::new(env, "appeal_sub") }
 pub fn evt_gov_appeal_resolved(env: &Env)   -> Symbol { Symbol::new(env, "appeal_res") }
+pub fn evt_gov_admin_prop(env: &Env)         -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_gov_admin_acc(env: &Env)          -> Symbol { Symbol::new(env, "admin_acc") }
+pub fn evt_gov_mkt_intervention(env: &Env)   -> Symbol { Symbol::new(env, "mkt_intervention") }
+pub fn evt_gov_coord_detected(env: &Env)     -> Symbol { Symbol::new(env, "coord_detected") }
+pub fn evt_gov_barrier_found(env: &Env)      -> Symbol { Symbol::new(env, "barrier_found") }
 
 // --- staking ---
 pub fn evt_staking_staked(env: &Env)         -> Symbol { Symbol::new(env, "staked") }
@@ -344,6 +349,12 @@ pub fn evt_anomaly_hold_placed(env: &Env)    -> Symbol { Symbol::new(env, "hold_
 pub fn evt_anomaly_detected(env: &Env)       -> Symbol { Symbol::new(env, "detected") }
 pub fn evt_anomaly_hold_cleared(env: &Env)   -> Symbol { Symbol::new(env, "hold_cleared") }
 
+// --- referral ---
+pub fn evt_referral_registered(env: &Env)  -> Symbol { Symbol::new(env, "registered") }
+pub fn evt_referral_reward(env: &Env)      -> Symbol { Symbol::new(env, "reward") }
+pub fn evt_referral_admin_prop(env: &Env)  -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_referral_velocity_alert(env: &Env) -> Symbol { Symbol::new(env, "velocity_alert") }
+
 // --- verify (verification) ---
 pub fn evt_verify_ok(env: &Env)     -> Symbol { Symbol::new(env, "verified") }
 pub fn evt_verify_revoke(env: &Env) -> Symbol { Symbol::new(env, "revoked") }
@@ -368,6 +379,20 @@ pub fn evt_treasury_tok_rejected(env: &Env) -> Symbol { Symbol::new(env, "tok_re
 pub fn evt_treasury_deposited(env: &Env)    -> Symbol { Symbol::new(env, "deposited") }
 pub fn evt_treasury_allocated(env: &Env)    -> Symbol { Symbol::new(env, "allocated") }
 pub fn evt_treasury_distributed(env: &Env)  -> Symbol { Symbol::new(env, "distributed") }
+pub fn evt_treasury_admin_prop(env: &Env)   -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_treasury_admin_acc(env: &Env)    -> Symbol { Symbol::new(env, "admin_acc") }
+pub fn evt_treasury_burn_exec(env: &Env)    -> Symbol { Symbol::new(env, "burn_exec") }
+pub fn evt_treasury_auth_added(env: &Env)   -> Symbol { Symbol::new(env, "auth_added") }
+pub fn evt_treasury_pricing_coord(env: &Env)-> Symbol { Symbol::new(env, "pricing_coord") }
+pub fn evt_treasury_rg_resumed(env: &Env)   -> Symbol { Symbol::new(env, "rg_resumed") }
+pub fn evt_treasury_oplog(env: &Env)        -> Symbol { Symbol::new(env, "oplog") }
+pub fn evt_treasury_deposit_from(env: &Env) -> Symbol { Symbol::new(env, "deposit_from") }
+pub fn evt_treasury_alloc_exec(env: &Env)   -> Symbol { Symbol::new(env, "alloc_exec") }
+pub fn evt_treasury_sched_dist(env: &Env)   -> Symbol { Symbol::new(env, "sched_dist") }
+pub fn evt_treasury_distrib_exec(env: &Env) -> Symbol { Symbol::new(env, "distrib_exec") }
+pub fn evt_treasury_buyback_ok(env: &Env)   -> Symbol { Symbol::new(env, "buyback_ok") }
+pub fn evt_treasury_buyback_fail(env: &Env) -> Symbol { Symbol::new(env, "buyback_fail") }
+pub fn evt_treasury_buyback_def(env: &Env)  -> Symbol { Symbol::new(env, "buyback_def") }
 
 // --- subscript (subscription) ---
 pub fn evt_sub_subscribed(env: &Env)  -> Symbol { Symbol::new(env, "subscribed") }
@@ -375,6 +400,7 @@ pub fn evt_sub_expired(env: &Env)     -> Symbol { Symbol::new(env, "expired") }
 pub fn evt_sub_renewed(env: &Env)     -> Symbol { Symbol::new(env, "renewed") }
 pub fn evt_sub_cancelled(env: &Env)   -> Symbol { Symbol::new(env, "cancelled") }
 pub fn evt_sub_paused(env: &Env)      -> Symbol { Symbol::new(env, "paused") }
+pub fn evt_sub_renewpaid(env: &Env)   -> Symbol { Symbol::new(env, "renewpaid") }
 
 // --- streak (streak rewards) ---
 pub fn evt_streak_broken(env: &Env)   -> Symbol { Symbol::new(env, "broken") }
