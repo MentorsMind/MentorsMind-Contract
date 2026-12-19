@@ -5477,6 +5477,14 @@ impl EscrowContract {
         (preserved_audits, preserved_logs)
     }
 
+    fn write_immutable_rollback_audit(env: &Env, audit: &ImmutableRollbackAuditRecord) {
+        let key = DataKey::ImmutableRollbackAudit(audit.rollback_id);
+        if env.storage().persistent().has(&key) {
+            panic!("Immutable rollback audit record already exists");
+        }
+        env.storage().persistent().set(&key, audit);
+    }
+
     pub fn emergency_rollback(env: Env, proposal_id: u32, executor: Address) -> bool {
         executor.require_auth();
         let now = env.ledger().timestamp();
@@ -5549,9 +5557,7 @@ impl EscrowContract {
             executor: executor.clone(),
             success: true,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::ImmutableRollbackAudit(proposal_id), &audit);
+        Self::write_immutable_rollback_audit(&env, &audit);
         true
     }
 
@@ -7654,5 +7660,27 @@ mod test {
         let id = setup_disputed(&f);
         assert!(f.client().try_resolve_dispute(&id, &101u32).is_err());
         assert_eq!(f.client().get_escrow(&id).status, EscrowStatus::Disputed);
+    }
+
+    #[test]
+    #[should_panic(expected = "Immutable rollback audit record already exists")]
+    fn test_immutable_rollback_audit_cannot_be_overwritten() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, EscrowContract);
+        let audit = ImmutableRollbackAuditRecord {
+            rollback_id: 7,
+            snapshot_id: 1,
+            evidence_hash: BytesN::from_array(&env, &[0; 32]),
+            preserved_emergency_audits: 0,
+            preserved_transition_logs: 0,
+            timestamp: 0,
+            executor: Address::generate(&env),
+            success: true,
+        };
+
+        env.as_contract(&contract_id, || {
+            EscrowContract::write_immutable_rollback_audit(&env, &audit);
+            EscrowContract::write_immutable_rollback_audit(&env, &audit);
+        });
     }
 }
