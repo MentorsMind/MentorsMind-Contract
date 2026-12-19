@@ -463,15 +463,16 @@ impl OracleContract {
             .persistent()
             .get(&key)
             .unwrap_or(Vec::new(&env));
+        // Evict the oldest readings first so the window never exceeds MAX_POINTS.
+        while points.len() >= MAX_POINTS {
+            points.remove(0);
+        }
         points.push_back(PricePoint {
             price,
             timestamp,
             feeder: feeder.clone(),
             submitted_at_ledger: reading_ledger,
         });
-        while points.len() > MAX_POINTS {
-            points.remove(0);
-        }
         env.storage().persistent().set(&key, &points);
         Self::_update_twap(&env, &asset, &points);
 
@@ -1672,5 +1673,28 @@ mod tests {
         // The proof is still within the freshness window even if the hash differs
         assert!(proof.within_freshness_window, "freshness window check is independent of hash match");
     }
-}
 
+    #[test]
+    fn test_price_points_stay_bounded_at_max_points_after_many_inserts() {
+        let (env, admin, contract_id) = setup();
+        env.ledger().set_timestamp(1_000);
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 15);
+        let asset = symbol_short!("XLM");
+
+        for i in 0..15u32 {
+            submit(&env, &client, &feeders.get(i).unwrap(), asset.clone(), 100, 900 + i as u64);
+        }
+
+        let stored: Vec<PricePoint> = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&(symbol_short!("PRICES"), asset.clone()))
+                .unwrap()
+        });
+        assert_eq!(stored.len(), MAX_POINTS);
+        // The five oldest readings (timestamps 900..=904) were evicted.
+        assert_eq!(stored.get(0).unwrap().timestamp, 905);
+        assert_eq!(stored.get(MAX_POINTS - 1).unwrap().timestamp, 914);
+    }
+}
