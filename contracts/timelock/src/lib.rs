@@ -713,6 +713,7 @@ impl TimelockController {
 /// Keeping the first three topics identical to `emit_timelock_event` preserves
 /// the standard topic layout while allowing off-chain monitors to filter
 /// guardian events by address directly on the topic.
+#[allow(deprecated)] // matches shared::events::emit, which uses Events::publish
 fn emit_timelock_guardian_event<D: IntoVal<Env, Val>>(
     env: &Env,
     event_type: Symbol,
