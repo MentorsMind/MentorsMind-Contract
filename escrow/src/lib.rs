@@ -3467,9 +3467,11 @@ impl EscrowContract {
 
         // ---- 3. Update failure record to mark recovery ----
         let now = env.ledger().timestamp();
-        failure.recovery_state = RecoveryState::Recovered;
-        failure.manual_recovery_at = now;
-        failure.manual_recovery_reason = recovery_reason_hash.clone();
+        shared::failure_tracking::mark_manual_recovery(
+            &env,
+            &mut failure,
+            recovery_reason_hash.clone(),
+        );
         Self::_set_failure_record(&env, escrow_id, &failure);
 
         // ---- 4. Emit audit event ----
