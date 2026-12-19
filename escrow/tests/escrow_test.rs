@@ -88,6 +88,9 @@ impl TestFixture {
     fn token(&self) -> TokenClient<'_> {
         TokenClient::new(&self.env, &self.token_address)
     }
+    /// Asset admin client for minting extra balance mid-test. It is in use (see
+    /// `test_three_failures_then_emergency_release_succeeds`), so the
+    /// `dead_code` suppression below is no longer needed.
     #[allow(dead_code)]
     fn sac(&self) -> StellarAssetClient<'_> {
         StellarAssetClient::new(&self.env, &self.token_address)

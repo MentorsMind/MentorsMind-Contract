@@ -461,3 +461,22 @@ pub fn compute_algo_protection_intervention(
 pub fn is_algo_restoration_eligible(record: &AlgorithmProtectionRecord, now: u64) -> bool {
     !record.intervention_active || now >= record.restoration_eligible_at
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoration_is_eligible_from_exactly_the_cooldown_end() {
+        let env = Env::default();
+        let record = AlgorithmProtectionRecord {
+            intervention_active: true,
+            combined_risk_score: 80,
+            reason: Symbol::new(&env, "coordinated_gaming"),
+            restoration_eligible_at: 100,
+        };
+
+        assert!(!is_algo_restoration_eligible(&record, 99));
+        assert!(is_algo_restoration_eligible(&record, 100));
+    }
+}
