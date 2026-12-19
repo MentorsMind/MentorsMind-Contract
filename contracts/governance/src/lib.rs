@@ -4558,17 +4558,12 @@ mod tests {
         gov.vote(&voter, &proposal_id, &true);
         let actual = env.budget().cpu_instruction_cost();
 
-        let diff = if actual > estimate.base_instructions {
-            actual - estimate.base_instructions
-        } else {
-            estimate.base_instructions - actual
-        };
-        let tolerance = actual / 5; // 20%
         assert!(
-            diff <= tolerance,
-            "estimate {} vs actual {} exceeds 20% tolerance",
+            GasEstimate::is_accurate(estimate.base_instructions, actual),
+            "estimate {} vs actual {} exceeds {} bps tolerance",
             estimate.base_instructions,
-            actual
+            actual,
+            GasEstimate::DEFAULT_TOLERANCE_BPS
         );
     }
 
