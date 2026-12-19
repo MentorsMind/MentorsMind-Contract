@@ -32,6 +32,9 @@ pub const EMERGENCY_MSIG_THRESHOLD: u32 = 4;
 /// Total emergency signer slots.
 pub const EMERGENCY_MSIG_SIGNERS: u32 = 7;
 
+/// Valid emergency scopes that can be granted to emergency admins.
+pub const VALID_EMERGENCY_SCOPES: &[&str] = &["emergency_release", "emergency_pause"];
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -279,6 +282,18 @@ impl MultisigValidation {
         payload.append(&reason_hash.clone().to_xdr(env));
         env.crypto().sha256(&payload).into()
     }
+
+    /// Validates that a scope is in the allowed list of emergency scopes.
+    pub fn is_valid_emergency_scope(scope: &Symbol) -> bool {
+        let scope_str = scope.to_string();
+        VALID_EMERGENCY_SCOPES.iter().any(|&s| s == scope_str)
+    }
+
+    /// Checks that a hash is non-zero (not the default all-zeros BytesN).
+    pub fn is_non_zero_hash(hash: &BytesN<32>) -> bool {
+        let zero = [0u8; 32];
+        hash.as_ref() != &zero
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -433,5 +448,30 @@ mod tests {
             &role,
             1_000 + EMERGENCY_ADMIN_TTL_SECS
         ));
+    }
+
+    #[test]
+    fn valid_scopes_accepted() {
+        let env = Env::default();
+        assert!(MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "emergency_release")));
+        assert!(MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "emergency_pause")));
+    }
+
+    #[test]
+    fn invalid_scopes_rejected() {
+        let env = Env::default();
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "all_ops")));
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "admin_control")));
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "unknown")));
+    }
+
+    #[test]
+    fn non_zero_hash_validation() {
+        let env = Env::default();
+        let zero_hash: BytesN<32> = BytesN::from_array(&env, &[0u8; 32]);
+        let non_zero: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
+
+        assert!(!MultisigValidation::is_non_zero_hash(&zero_hash));
+        assert!(MultisigValidation::is_non_zero_hash(&non_zero));
     }
 }

@@ -2854,6 +2854,10 @@ impl EscrowContract {
     ) -> u32 {
         proposer.require_auth();
 
+        if !MultisigValidation::is_non_zero_hash(&reason_hash) {
+            panic!("reason_hash cannot be a zero hash");
+        }
+
         let signers: Vec<Address> = env
             .storage()
             .persistent()
