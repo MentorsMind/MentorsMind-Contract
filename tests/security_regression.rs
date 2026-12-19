@@ -267,7 +267,7 @@ fn replay_timelock_same_salt_different_nonce_distinct_op_ids() {
 
     // Advance past the operation and execute to consume it.
     advance_time(&env, MIN_DELAY + TIMESTAMP_TOLERANCE_SECS + 1);
-    tl.execute(&id1);
+    tl.execute(&id1, &args);
 
     // Scheduling again with the same salt gets a fresh op_id (nonce incremented).
     let id2 = tl.schedule(&admin, &target, &noop, &args, &MIN_DELAY, &salt);
@@ -287,9 +287,9 @@ fn replay_timelock_executed_op_rejected() {
 
     let op_id = tl.schedule(&admin, &target, &noop, &args, &MIN_DELAY, &zero_hash(&env));
     advance_time(&env, MIN_DELAY + TIMESTAMP_TOLERANCE_SECS + 1);
-    tl.execute(&op_id);
+    tl.execute(&op_id, &args);
 
-    let result = tl.try_execute(&op_id);
+    let result = tl.try_execute(&op_id, &args);
     assert_eq!(result, Err(Ok(TimelockError::AlreadyDone)));
 }
 
@@ -717,7 +717,7 @@ fn timelock_manip_execute_before_delay_rejected() {
     // Advance to one second before ready.
     advance_time(&env, MIN_DELAY - 1);
 
-    let result = tl.try_execute(&op_id);
+    let result = tl.try_execute(&op_id, &Vec::new(&env));
     assert_eq!(result, Err(Ok(TimelockError::NotReady)));
 }
 
@@ -741,7 +741,7 @@ fn timelock_manip_execute_at_tolerance_boundary_rejected() {
     // be before ready_at for a strict contract. Test the boundary.
     advance_time(&env, MIN_DELAY.saturating_sub(TIMESTAMP_TOLERANCE_SECS + 1));
 
-    let result = tl.try_execute(&op_id);
+    let result = tl.try_execute(&op_id, &Vec::new(&env));
     assert_eq!(result, Err(Ok(TimelockError::NotReady)));
 }
 
@@ -777,7 +777,7 @@ fn timelock_manip_cancelled_op_cannot_execute() {
 
     advance_time(&env, MIN_DELAY + TIMESTAMP_TOLERANCE_SECS + 1);
 
-    let result = tl.try_execute(&op_id);
+    let result = tl.try_execute(&op_id, &Vec::new(&env));
     assert_eq!(result, Err(Ok(TimelockError::OperationNotFound)));
 }
 
@@ -800,7 +800,7 @@ fn timelock_manip_non_admin_cannot_cancel() {
 
     // Op still present — can be executed after delay.
     advance_time(&env, MIN_DELAY + TIMESTAMP_TOLERANCE_SECS + 1);
-    tl.execute(&op_id); // must not panic
+    tl.execute(&op_id, &Vec::new(&env)); // must not panic
 }
 
 /// An expired operation (past OPERATION_EXPIRY_SECS after ready_at) cannot
@@ -822,7 +822,7 @@ fn timelock_manip_expired_operation_rejected() {
     // Advance past ready_at AND past the expiry window.
     advance_time(&env, MIN_DELAY + OPERATION_EXPIRY_SECS + 1);
 
-    let result = tl.try_execute(&op_id);
+    let result = tl.try_execute(&op_id, &Vec::new(&env));
     assert_eq!(result, Err(Ok(TimelockError::NotReady)),
         "operation past expiry must be rejected");
 }

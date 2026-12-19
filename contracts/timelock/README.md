@@ -6,7 +6,7 @@ A Soroban timelock controller (`mentorminds-timelock`) that enforces a mandatory
 
 - Delayed execution: operations are scheduled with a delay between 48 hours (`MIN_DELAY`) and 30 days (`MAX_DELAY`).
 - Operations expire 14 days (`OPERATION_EXPIRY_SECS`) after their `ready_at` time and cannot be executed afterwards.
-- Operation IDs are SHA-256 hashes over the full payload (proposer, target, function, args, ready_at, nonce, salt), preventing prediction and collisions.
+- Operation IDs are SHA-256 hashes over the full payload (proposer, target, function, args_hash, ready_at, nonce, salt), preventing prediction and collisions. Only `args_hash = sha256(args_xdr)` is stored, not the full argument list.
 - A separately registered guardian multisig (minimum 4-of-7 configuration) can `emergency_cancel` any pending operation, rate-limited to 3 overrides per 30 days, with a required justification hash and an immutable audit trail.
 - Guardian rotation is controlled by the current guardian itself (not the admin) once bootstrapped; the admin can only set the first guardian.
 - Security-critical timestamp/state-transition logic is factored into a pure `logic` module verified with Kani formal-verification harnesses (`src/proofs.rs`, gated behind `#[cfg(kani)]`).
@@ -22,7 +22,7 @@ A Soroban timelock controller (`mentorminds-timelock`) that enforces a mandatory
 ### Operations
 
 - `schedule(caller: Address, target: Address, function: Symbol, args: Vec<Val>, delay: u64, salt: BytesN<32>) -> Result<BytesN<32>, Error>` — Schedule a delayed call; requires caller auth, validates delay bounds, returns the derived `op_id`.
-- `execute(operation_id: BytesN<32>)` — Invoke the target contract with the stored function/args once ready (after `ready_at` + 60s tolerance) and before expiry; marks the operation done.
+- `execute(operation_id: BytesN<32>, args: Vec<Val>)` — Recomputes `sha256(args_xdr)` and verifies it against the stored `args_hash`, then invokes the target contract once ready (after `ready_at` + 60s tolerance) and before expiry; mismatched args are rejected with `ArgsHashMismatch`, and success marks the operation done.
 - `cancel(operation_id: BytesN<32>)` — Cancel a pending operation; requires auth of the proposer or the admin (whichever is applicable).
 - `emergency_cancel(guardian_multisig: Address, operation_id: BytesN<32>, reason_hash: BytesN<32>) -> Result<(), Error>` — Guardian-only cancel regardless of proposer/admin; requires non-zero justification hash, enforces the override rate limit, and records an audit entry.
 

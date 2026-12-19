@@ -107,7 +107,7 @@ pub fn run() -> Vec<BenchResult> {
             li.timestamp += MIN_DELAY + TIMESTAMP_TOLERANCE_SECS + 1;
         });
         let snap = measure(&f.env, || {
-            f.client().execute(&op_id);
+            f.client().execute(&op_id, &SorobanVec::new(&f.env));
         });
         results.push(BenchResult {
             contract: CONTRACT.into(),

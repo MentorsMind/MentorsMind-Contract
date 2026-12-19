@@ -78,7 +78,7 @@ mod tests {
         // 8. Wait and Execute
         env.ledger()
             .set_timestamp(env.ledger().timestamp() + 172801);
-        timelock_client.execute(&op_id);
+        timelock_client.execute(&op_id, &inner_args);
 
         // 10. Verify
         assert_eq!(escrow_client.get_fee_bps(), 1000);

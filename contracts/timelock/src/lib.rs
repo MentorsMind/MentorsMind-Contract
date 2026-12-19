@@ -2,13 +2,14 @@
 #![allow(unexpected_cfgs)] // kani proofs use #[cfg(kani)] injected by the cargo-kani driver
 use multisig_admin::MultisigAdminContractClient;
 use shared::events::{
-    emit_timelock_event, evt_timelock_adm_xfr, evt_timelock_cancel, evt_timelock_emerg_cancel,
-    evt_timelock_exec, evt_timelock_guardian_set, evt_timelock_init, evt_timelock_sched,
+    contract_timelock, emit_timelock_event, evt_timelock_adm_xfr, evt_timelock_cancel,
+    evt_timelock_emerg_cancel, evt_timelock_exec, evt_timelock_guardian_set, evt_timelock_init,
+    evt_timelock_sched, EVENT_SCHEMA_VERSION,
 };
 use shared::{Pagination, MAX_PAGE_SIZE};
 use soroban_sdk::{
     contract, contractimpl, contracterror, contracttype, panic_with_error, Address, Bytes,
-    BytesN, Env, Symbol, Val, Vec,
+    BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
 
@@ -42,6 +43,8 @@ pub enum Error {
     ActionVetoed = 13,
     /// Operation was not executed within `OPERATION_EXPIRY_SECS` of `ready_at`.
     OperationExpired = 14,
+    /// Caller-supplied execution args do not match the scheduled args hash.
+    ArgsHashMismatch = 15,
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +155,9 @@ pub struct Operation {
     pub proposer: Address,
     pub target: Address,
     pub function: Symbol,
-    pub args: Vec<Val>,
+    /// SHA-256 hash of the XDR-encoded arguments. Full args are supplied again
+    /// at execution time and verified against this hash.
+    pub args_hash: BytesN<32>,
     pub ready_at: u64,
     pub done: bool,
 }
@@ -275,13 +280,14 @@ impl TimelockController {
 
         let now = env.ledger().timestamp();
         let ready_at = now.checked_add(delay).expect("timestamp overflow");
+        let args_hash: BytesN<32> = env.crypto().sha256(&args.to_xdr(&env)).into();
 
         // Derive op_id as SHA-256 of the full operation payload for collision resistance.
         let mut payload = Bytes::new(&env);
         payload.append(&caller.clone().to_xdr(&env));
         payload.append(&target.clone().to_xdr(&env));
         payload.append(&function.clone().to_xdr(&env));
-        payload.append(&args.clone().to_xdr(&env));
+        payload.append(&args_hash.clone().to_xdr(&env));
         payload.append(&ready_at.to_xdr(&env));
         payload.append(&count.to_xdr(&env));
         payload.append(&salt.clone().to_xdr(&env));
@@ -290,7 +296,7 @@ impl TimelockController {
             proposer: caller.clone(),
             target: target.clone(),
             function: function.clone(),
-            args,
+            args_hash,
             ready_at,
             done: false,
         };
@@ -321,7 +327,11 @@ impl TimelockController {
     }
 
     /// Execute a ready operation.
-    pub fn execute(env: Env, operation_id: BytesN<32>) {
+    ///
+    /// Callers must supply the full `args`; their XDR hash is recomputed and
+    /// checked against the `args_hash` committed at schedule time, so
+    /// execution cannot substitute tampered arguments.
+    pub fn execute(env: Env, operation_id: BytesN<32>, args: Vec<Val>) {
         let mut op: Operation = env
             .storage()
             .persistent()
@@ -348,7 +358,13 @@ impl TimelockController {
             panic_with_error!(&env, Error::OperationExpired);
         }
 
-        env.invoke_contract::<Val>(&op.target, &op.function, op.args.clone());
+        // Verify caller-supplied args match the hash committed at schedule time.
+        let supplied_hash: BytesN<32> = env.crypto().sha256(&args.clone().to_xdr(&env)).into();
+        if supplied_hash != op.args_hash {
+            panic_with_error!(&env, Error::ArgsHashMismatch);
+        }
+
+        env.invoke_contract::<Val>(&op.target, &op.function, args);
         op.done = true;
         env.storage()
             .persistent()
@@ -464,9 +480,10 @@ impl TimelockController {
             .persistent()
             .set(&DataKey::Cancelled(operation_id.clone()), &true);
 
-        emit_timelock_event(
+        emit_timelock_guardian_event(
             &env,
             evt_timelock_emerg_cancel(&env),
+            guardian_multisig.clone(),
             (operation_id, guardian_multisig, reason_hash),
         );
         Ok(())
@@ -524,9 +541,10 @@ impl TimelockController {
             .instance()
             .set(&DataKey::GuardianMultisig, &new_guardian);
 
-        emit_timelock_event(
+        emit_timelock_guardian_event(
             &env,
             evt_timelock_guardian_set(&env),
+            new_guardian.clone(),
             (admin, new_guardian),
         );
         Ok(())
@@ -689,6 +707,29 @@ impl TimelockController {
 // Internal Helper Functions for Guardian Authorization
 // ---------------------------------------------------------------------------
 
+/// Emit a guardian event with the guardian address as a fourth, indexed topic:
+/// `(contract, version, event_type, guardian)`.
+///
+/// Keeping the first three topics identical to `emit_timelock_event` preserves
+/// the standard topic layout while allowing off-chain monitors to filter
+/// guardian events by address directly on the topic.
+fn emit_timelock_guardian_event<D: IntoVal<Env, Val>>(
+    env: &Env,
+    event_type: Symbol,
+    guardian: Address,
+    data: D,
+) {
+    env.events().publish(
+        (
+            contract_timelock(env),
+            EVENT_SCHEMA_VERSION,
+            event_type,
+            guardian,
+        ),
+        data,
+    );
+}
+
 /// Validate that guardian override is within the 3-per-30-day limit
 fn validate_guardian_override_limit(env: &Env, guardian: &Address, now: u64) -> Result<(), Error> {
     let period_start = logic::get_override_period_start(now);
@@ -783,7 +824,7 @@ mod tests {
     use super::*;
     use multisig_admin::{MultisigAdminContract, MultisigAdminContractClient};
     use soroban_sdk::{
-        testutils::{Address as _, Ledger},
+        testutils::{Address as _, Events as _, Ledger},
         Env, IntoVal,
     };
 
@@ -854,7 +895,13 @@ mod tests {
 
         // Advance to exactly ready_at — still blocked by tolerance window.
         env.ledger().with_mut(|li| li.timestamp += MIN_DELAY);
-        client.execute(&op_id);
+        client.execute(&op_id, &Vec::new(&env));
+    }
+
+    fn executable_args(env: &Env) -> Vec<Val> {
+        let mut args = Vec::new(env);
+        args.push_back(25u32.into_val(env));
+        args
     }
 
     /// Schedules a `MockTarget::set_fee` call so that `execute` has a real
@@ -866,8 +913,7 @@ mod tests {
     ) -> BytesN<32> {
         let target = env.register_contract(None, MockTarget);
         let function = Symbol::new(env, "set_fee");
-        let mut args = Vec::new(env);
-        args.push_back(25u32.into_val(env));
+        let args = executable_args(env);
         let salt = BytesN::from_array(env, &[7u8; 32]);
         client.schedule(caller, &target, &function, &args, &MIN_DELAY, &salt)
     }
@@ -883,8 +929,10 @@ mod tests {
 
         assert!(client.is_operation_expired(&op_id));
         assert_eq!(
-            client.try_execute(&op_id),
-            Err(Ok(Error::OperationExpired))
+            client.try_execute(&op_id, &executable_args(&env)),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::OperationExpired as u32
+            )))
         );
         assert!(!client.is_operation_done(&op_id));
     }
@@ -899,8 +947,10 @@ mod tests {
             .with_mut(|li| li.timestamp += MIN_DELAY + OPERATION_EXPIRY_SECS);
 
         assert_eq!(
-            client.try_execute(&op_id),
-            Err(Ok(Error::OperationExpired))
+            client.try_execute(&op_id, &executable_args(&env)),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::OperationExpired as u32
+            )))
         );
     }
 
@@ -914,7 +964,7 @@ mod tests {
             .with_mut(|li| li.timestamp += MIN_DELAY + OPERATION_EXPIRY_SECS - 1);
 
         assert!(!client.is_operation_expired(&op_id));
-        client.execute(&op_id);
+        client.execute(&op_id, &executable_args(&env));
         assert!(client.is_operation_done(&op_id));
     }
 
@@ -927,7 +977,7 @@ mod tests {
         env.ledger()
             .with_mut(|li| li.timestamp += MIN_DELAY + TIMESTAMP_TOLERANCE_SECS);
 
-        client.execute(&op_id);
+        client.execute(&op_id, &executable_args(&env));
         assert!(client.is_operation_done(&op_id));
     }
 
@@ -982,7 +1032,7 @@ mod tests {
         env.ledger().with_mut(|ledger| {
             ledger.timestamp += MIN_DELAY + TIMESTAMP_TOLERANCE_SECS;
         });
-        client.execute(&executed_id);
+        client.execute(&executed_id, &args);
 
         assert_eq!(client.get_operation_count(), 3);
         let first_page = client.get_operations_page(&0, &2);
@@ -1131,5 +1181,146 @@ mod tests {
 
         let result = client.try_emergency_cancel(&some_address, &op_id, &reason_hash);
         assert_eq!(result, Err(Ok(Error::NotGuardian)));
+    }
+
+    #[test]
+    fn test_emergency_cancel_event_indexes_guardian_topic() {
+        use soroban_sdk::xdr::{ContractEventBody, ScVal};
+
+        let (env, admin, client) = setup();
+        let (guardian_id, _signers) = deploy_guardian(&env, 7, 4);
+        client.set_guardian_multisig(&admin, &guardian_id);
+
+        let op_id = schedule_op(&env, &client, &admin);
+        let reason_hash = BytesN::from_array(&env, &[7u8; 32]);
+        client.emergency_cancel(&guardian_id, &op_id, &reason_hash);
+
+        let events = env.events().all();
+        let event = events.events().last().expect("emergency cancel event");
+        let ContractEventBody::V0(body) = &event.body;
+
+        // Standard (contract, version, event_type) prefix plus indexed guardian.
+        assert_eq!(body.topics.len(), 4);
+        assert!(
+            matches!(&body.topics[0], ScVal::Symbol(s) if s.to_utf8_string().map(|v| v == "timelock").unwrap_or(false)),
+            "topic[0] must be the contract symbol"
+        );
+        assert!(
+            matches!(&body.topics[1], ScVal::U32(1)),
+            "topic[1] must be the schema version"
+        );
+        assert!(
+            matches!(&body.topics[2], ScVal::Symbol(s) if s.to_utf8_string().map(|v| v == "em_cancel").unwrap_or(false)),
+            "topic[2] must be the event type symbol"
+        );
+        assert_eq!(
+            body.topics[3],
+            ScVal::from(guardian_id.clone()),
+            "topic[3] must be the indexed guardian address"
+        );
+
+        // Off-chain monitors can filter events by the guardian topic.
+        let other_guardian = Address::generate(&env);
+        let matching = events
+            .events()
+            .iter()
+            .filter(|evt| match &evt.body {
+                ContractEventBody::V0(b) => b
+                    .topics
+                    .iter()
+                    .any(|t| *t == ScVal::from(guardian_id.clone())),
+            })
+            .count();
+        assert_eq!(matching, 1, "guardian topic must be searchable");
+        let non_matching = events
+            .events()
+            .iter()
+            .filter(|evt| match &evt.body {
+                ContractEventBody::V0(b) => b
+                    .topics
+                    .iter()
+                    .any(|t| *t == ScVal::from(other_guardian.clone())),
+            })
+            .count();
+        assert_eq!(non_matching, 0);
+    }
+
+    #[test]
+    fn test_guardian_set_event_indexes_guardian_topic() {
+        use soroban_sdk::xdr::{ContractEventBody, ScVal};
+
+        let (env, admin, client) = setup();
+        let (guardian_id, _signers) = deploy_guardian(&env, 7, 4);
+        client.set_guardian_multisig(&admin, &guardian_id);
+
+        let events = env.events().all();
+        let event = events.events().last().expect("guardian set event");
+        let ContractEventBody::V0(body) = &event.body;
+
+        assert_eq!(body.topics.len(), 4);
+        assert!(
+            matches!(&body.topics[0], ScVal::Symbol(s) if s.to_utf8_string().map(|v| v == "timelock").unwrap_or(false)),
+            "topic[0] must be the contract symbol"
+        );
+        assert!(
+            matches!(&body.topics[1], ScVal::U32(1)),
+            "topic[1] must be the schema version"
+        );
+        assert!(
+            matches!(&body.topics[2], ScVal::Symbol(s) if s.to_utf8_string().map(|v| v == "guard_set").unwrap_or(false)),
+            "topic[2] must be the event type symbol"
+        );
+        assert_eq!(
+            body.topics[3],
+            ScVal::from(guardian_id.clone()),
+            "topic[3] must be the indexed guardian address"
+        );
+    }
+
+    #[test]
+    fn test_schedule_stores_args_hash() {
+        let (env, admin, client) = setup();
+        let target = env.register_contract(None, MockTarget);
+        let function = Symbol::new(&env, "set_fee");
+        let args = executable_args(&env);
+        let salt = BytesN::from_array(&env, &[11u8; 32]);
+
+        let op_id = client.schedule(&admin, &target, &function, &args, &MIN_DELAY, &salt);
+        let op = client.get_operation(&op_id);
+
+        let expected: BytesN<32> = env.crypto().sha256(&args.clone().to_xdr(&env)).into();
+        assert_eq!(op.args_hash, expected);
+
+        // Changing the args changes the committed hash.
+        let mut other_args: Vec<Val> = Vec::new(&env);
+        other_args.push_back(26u32.into_val(&env));
+        let other_hash: BytesN<32> = env
+            .crypto()
+            .sha256(&other_args.clone().to_xdr(&env))
+            .into();
+        assert_ne!(op.args_hash, other_hash);
+    }
+
+    #[test]
+    fn test_execute_rejects_mismatched_args_hash() {
+        let (env, admin, client) = setup();
+        let op_id = schedule_executable_op(&env, &client, &admin);
+        env.ledger()
+            .with_mut(|li| li.timestamp += MIN_DELAY + TIMESTAMP_TOLERANCE_SECS);
+
+        let mut wrong_args: Vec<Val> = Vec::new(&env);
+        wrong_args.push_back(26u32.into_val(&env));
+
+        assert_eq!(
+            client.try_execute(&op_id, &wrong_args),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::ArgsHashMismatch as u32
+            )))
+        );
+        assert!(!client.is_operation_done(&op_id));
+
+        // Correct args still execute successfully.
+        client.execute(&op_id, &executable_args(&env));
+        assert!(client.is_operation_done(&op_id));
     }
 }
