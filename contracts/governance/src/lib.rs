@@ -52,6 +52,8 @@ const SNAPSHOT: Symbol = symbol_short!("SNAPSHOT");
 const PROPOSAL_COUNT: Symbol = symbol_short!("PROP_CNT");
 const VOTING_PERIOD_SECS: Symbol = symbol_short!("VOT_PER");
 const QUORUM_BPS: Symbol = symbol_short!("QRM_BPS");
+const EARLY_WINDOW_END_BPS_KEY: Symbol = symbol_short!("EARLY_END");
+const MID_WINDOW_END_BPS_KEY: Symbol = symbol_short!("MID_END");
 const CURRENT_FEE_BPS: Symbol = symbol_short!("FEE_BPS");
 const CURRENT_AUTO_RELEASE_SECS: Symbol = symbol_short!("AUTO_REL");
 const TEMPLATES: Symbol = symbol_short!("TMPLATES");
@@ -82,11 +84,11 @@ const PER_STORAGE_OP_INSTRUCTIONS: u64 = 2_000;
 const PER_CROSS_CALL_INSTRUCTIONS: u64 = 300_000;
 
 // ─── Time-weighted voting constants ──────────────────────────────────────
-/// Early window: 0–33% of voting period — 80% weight (8000 bps)
+/// Default early window: 0–33% of voting period — 80% weight (8000 bps)
 const EARLY_WINDOW_END_BPS: u64 = 3_300; // 33.00% in basis points
 const EARLY_WEIGHT_BPS: u32 = 8_000; // 80.00%
 
-/// Mid window: 33–66% — 100% weight (10000 bps)
+/// Default mid-window end: 66% — 100% weight (10000 bps)
 const MID_WINDOW_END_BPS: u64 = 6_600; // 66.00%
 const MID_WEIGHT_BPS: u32 = 10_000; // 100.00%
 
@@ -110,6 +112,8 @@ pub enum Error {
     InvalidAdminChange = 6,
     /// Arbitrator was previously involved in a dispute between the same parties
     ArbitratorConflict = 7,
+    /// Voting-window boundaries must satisfy 0 < early < mid < 10,000.
+    InvalidVotingParams = 8,
 }
 
 #[contracttype]
@@ -500,6 +504,34 @@ impl GovernanceContract {
         emit_governance_event(&env, evt_gov_timelock_set(&env), timelock);
     }
 
+    /// Set the early and mid voting-window boundaries in basis points.
+    ///
+    /// Boundaries must satisfy `0 < early_window_end_bps <
+    /// mid_window_end_bps < 10_000`.
+    pub fn set_voting_params(
+        env: Env,
+        admin: Address,
+        early_window_end_bps: u64,
+        mid_window_end_bps: u64,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+
+        if early_window_end_bps == 0
+            || early_window_end_bps >= mid_window_end_bps
+            || mid_window_end_bps >= 10_000
+        {
+            return Err(Error::InvalidVotingParams);
+        }
+
+        env.storage()
+            .instance()
+            .set(&EARLY_WINDOW_END_BPS_KEY, &early_window_end_bps);
+        env.storage()
+            .instance()
+            .set(&MID_WINDOW_END_BPS_KEY, &mid_window_end_bps);
+        Ok(())
+    }
+
     /// Add a (target, function) pair to the ExecuteCall allowlist. Admin only.
     pub fn add_allowed_call(env: Env, admin: Address, target: Address, function: Symbol) {
         Self::assert_admin(&env, &admin);
@@ -759,10 +791,8 @@ impl GovernanceContract {
     /// Determine the voting window and weight multiplier for a proposal at
     /// the given time.
     ///
-    /// Returns a `VotingWindow` where:
-    /// - `window == 0` (early):   0–33%   → 80%  weight (8000 bps)
-    /// - `window == 1` (mid):    33–66%  → 100% weight (10000 bps)
-    /// - `window == 2` (late):   66–100% → 110% weight (11000 bps)
+    /// Returns a `VotingWindow` using the configured window boundaries
+    /// (33% and 66% by default) and the corresponding weight multiplier.
     pub fn get_voting_window(env: Env, proposal_id: u32) -> VotingWindow {
         let proposal = Self::get_proposal(env.clone(), proposal_id);
         let now = env.ledger().timestamp();
@@ -778,12 +808,23 @@ impl GovernanceContract {
 
         let pct_bps = elapsed.checked_mul(10_000).unwrap_or(0) / total;
 
-        if pct_bps <= EARLY_WINDOW_END_BPS {
+        let early_window_end_bps: u64 = env
+            .storage()
+            .instance()
+            .get(&EARLY_WINDOW_END_BPS_KEY)
+            .unwrap_or(EARLY_WINDOW_END_BPS);
+        let mid_window_end_bps: u64 = env
+            .storage()
+            .instance()
+            .get(&MID_WINDOW_END_BPS_KEY)
+            .unwrap_or(MID_WINDOW_END_BPS);
+
+        if pct_bps <= early_window_end_bps {
             VotingWindow {
                 window: 0,
                 weight_bps: EARLY_WEIGHT_BPS,
             }
-        } else if pct_bps <= MID_WINDOW_END_BPS {
+        } else if pct_bps <= mid_window_end_bps {
             VotingWindow {
                 window: 1,
                 weight_bps: MID_WEIGHT_BPS,
@@ -4376,6 +4417,47 @@ mod tests {
         let window = gov.get_voting_window(&proposal_id);
         assert_eq!(window.window, 2, "should be late window");
         assert_eq!(window.weight_bps, 11000, "late weight should be 11000");
+    }
+
+    #[test]
+    fn test_set_voting_params_rejects_invalid_boundaries() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (gov, admin, _, _, _) = setup_weighted_vote_test(&env, 100_000);
+
+        assert_eq!(
+            gov.try_set_voting_params(&admin, &0, &6_600),
+            Err(Ok(Error::InvalidVotingParams))
+        );
+        assert_eq!(
+            gov.try_set_voting_params(&admin, &3_300, &3_300),
+            Err(Ok(Error::InvalidVotingParams))
+        );
+        assert_eq!(
+            gov.try_set_voting_params(&admin, &3_300, &10_000),
+            Err(Ok(Error::InvalidVotingParams))
+        );
+    }
+
+    #[test]
+    fn test_set_voting_params_updates_window_classification() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (gov, admin, voter, _, _) = setup_weighted_vote_test(&env, 100_000);
+        let proposal_id = gov.create_proposal(
+            &voter,
+            &Bytes::from_slice(&env, b"Voting params test"),
+            &BytesN::from_array(&env, &[28u8; 32]),
+            &ProposalAction::UpdateFee(300),
+        );
+        let proposal_created_at = gov.get_proposal(&proposal_id).created_at;
+
+        gov.set_voting_params(&admin, &2_000, &7_000).unwrap();
+        env.ledger().set_timestamp(proposal_created_at + 25_000);
+
+        let window = gov.get_voting_window(&proposal_id);
+        assert_eq!(window.window, 1, "25% should be mid with the updated boundary");
+        assert_eq!(window.weight_bps, 10_000);
     }
 
     // ── #761: gas estimation ────────────────────────────────────────────────
