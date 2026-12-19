@@ -276,6 +276,86 @@ impl RecurringAllowanceContract {
             .get(&DataKey::Allowance(owner, spender, token))
             .expect("allowance not found")
     }
+
+    /// Atomically increase the allowance amount by delta using checked_add.
+    /// Prevents front-running attacks by avoiding the race condition of set_allowance.
+    pub fn increase_allowance(
+        env: Env,
+        owner: Address,
+        spender: Address,
+        token: Address,
+        delta: i128,
+    ) -> Result<i128, Error> {
+        owner.require_auth();
+
+        if delta <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let key = DataKey::Allowance(owner.clone(), spender.clone(), token.clone());
+        let mut record: AllowanceRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::AllowanceNotFound)?;
+
+        let new_amount = record.amount_per_period
+            .checked_add(delta)
+            .ok_or(Error::InvalidAmount)?;
+
+        record.amount_per_period = new_amount;
+        env.storage().persistent().set(&key, &record);
+
+        emit_allowance_event(
+            &env,
+            evt_allowance_authorized(&env),
+            (spender, token, new_amount, record.max_periods, record.period_seconds),
+        );
+
+        Ok(new_amount)
+    }
+
+    /// Atomically decrease the allowance amount by delta using checked_sub.
+    /// Returns an error if the result would underflow.
+    pub fn decrease_allowance(
+        env: Env,
+        owner: Address,
+        spender: Address,
+        token: Address,
+        delta: i128,
+    ) -> Result<i128, Error> {
+        owner.require_auth();
+
+        if delta <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
+        let key = DataKey::Allowance(owner.clone(), spender.clone(), token.clone());
+        let mut record: AllowanceRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::AllowanceNotFound)?;
+
+        let new_amount = record.amount_per_period
+            .checked_sub(delta)
+            .ok_or(Error::InsufficientAllowance)?;
+
+        if new_amount < 0 {
+            return Err(Error::InsufficientAllowance);
+        }
+
+        record.amount_per_period = new_amount;
+        env.storage().persistent().set(&key, &record);
+
+        emit_allowance_event(
+            &env,
+            evt_allowance_revoked(&env),
+            (spender, token),
+        );
+
+        Ok(new_amount)
+    }
 }
 
 #[cfg(test)]

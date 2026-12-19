@@ -240,6 +240,14 @@ impl SubscriptionAnalytics {
         Self::sum_mentor_window(&env, &mentor, 30)
     }
 
+    /// Get total accumulated mentor revenue from all recorded renewals.
+    pub fn get_mentor_revenue(env: Env, mentor: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MentorRevenue30d(mentor))
+            .unwrap_or(0)
+    }
+
     /// Protocol-wide 30-day revenue for a page of mentors.
     /// `limit` is capped at 100; use offset paging for larger mentor sets.
     pub fn get_protocol_revenue_30d(env: Env, offset: u32, limit: u32) -> i128 {
@@ -315,6 +323,13 @@ impl SubscriptionAnalytics {
 
     /// Record an escrow completion for analytics tracking (#468).
     pub fn record_escrow(env: Env, volume: i128, duration_secs: u64, disputed: bool) {
+        let sub_contract: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SubContract)
+            .expect("Not initialized");
+        sub_contract.require_auth();
+
         let count: u32 = env.storage().persistent().get(&DataKey::EscrowCount).unwrap_or(0);
         let total_vol: i128 = env
             .storage()

@@ -8,6 +8,7 @@ use soroban_sdk::{
 
 const DECAY_HALF_LIFE_SECS: u64 = 6 * 30 * 24 * 3600; // 6 months in seconds
 const FULL_WEIGHT: i128 = 1000; // scaling factor for weight
+const REVOCATION_WINDOW_SECS: u64 = 7 * 24 * 60 * 60; // 7 days
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -32,6 +33,8 @@ pub enum DataKey {
     EndorsedSkills(Address),
     /// Address of the health dashboard for metric reporting.
     HealthDashboard,
+    /// Track revoked endorsements: (endorser, endorsee, skill) -> revoked at timestamp
+    RevokedEndorsement(Address, Address, Symbol),
 }
 
 #[contracttype]
@@ -289,6 +292,35 @@ impl EndorsementsContract {
         );
     }
 
+    /// Revoke an endorsement within the revocation window (7 days).
+    /// Revoked endorsements are excluded from reputation calculations.
+    pub fn revoke_endorsement(env: Env, endorser: Address, endorsee: Address, skill: Symbol) {
+        endorser.require_auth();
+
+        let endorsement_key =
+            DataKey::Endorsement(endorser.clone(), endorsee.clone(), skill.clone());
+        let record: EndorsementRecord = env
+            .storage()
+            .persistent()
+            .get(&endorsement_key)
+            .expect("endorsement not found");
+
+        let now = env.ledger().timestamp();
+        let elapsed = now.saturating_sub(record.endorsed_at);
+
+        if elapsed > REVOCATION_WINDOW_SECS {
+            panic!("revocation window expired");
+        }
+
+        let revoked_key = DataKey::RevokedEndorsement(endorser.clone(), endorsee.clone(), skill.clone());
+        env.storage().persistent().set(&revoked_key, &now);
+
+        env.events().publish(
+            (Symbol::new(&env, "endorsement_revoked"), endorsee, skill),
+            endorser,
+        );
+    }
+
     pub fn get_endorsement_count(env: Env, endorsee: Address, skill: Symbol) -> u32 {
         env.storage()
             .persistent()
@@ -393,6 +425,11 @@ impl EndorsementsContract {
                 .unwrap_or(Vec::new(&env));
 
             for endorser in endorsers.iter() {
+                let revoked_key = DataKey::RevokedEndorsement(endorser.clone(), endorsee.clone(), skill.clone());
+                if env.storage().persistent().has(&revoked_key) {
+                    continue;
+                }
+
                 let weight = Self::get_endorsement_weight(
                     env.clone(),
                     endorser,

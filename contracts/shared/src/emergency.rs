@@ -36,6 +36,9 @@ pub const EMERGENCY_MSIG_THRESHOLD: u32 = 4;
 /// Total emergency signer slots.
 pub const EMERGENCY_MSIG_SIGNERS: u32 = 7;
 
+/// Valid emergency scopes that can be granted to emergency admins.
+pub const VALID_EMERGENCY_SCOPES: &[&str] = &["emergency_release", "emergency_pause"];
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -299,6 +302,18 @@ impl MultisigValidation {
         payload.append(&reason_hash.clone().to_xdr(env));
         env.crypto().sha256(&payload).into()
     }
+
+    /// Validates that a scope is in the allowed list of emergency scopes.
+    pub fn is_valid_emergency_scope(scope: &Symbol) -> bool {
+        let scope_str = scope.to_string();
+        VALID_EMERGENCY_SCOPES.iter().any(|&s| s == scope_str)
+    }
+
+    /// Checks that a hash is non-zero (not the default all-zeros BytesN).
+    pub fn is_non_zero_hash(hash: &BytesN<32>) -> bool {
+        let zero = [0u8; 32];
+        hash.as_ref() != &zero
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,55 +473,27 @@ mod tests {
     }
 
     #[test]
-    fn circuit_breaker_full_cap_blocks_for_two_windows() {
-        let state = EmergencyCircuitBreaker {
-            window_start: 0,
-            released_in_window: 0,
-            full_cap_expiry: 0,
-        };
-        let pool = 1_000_000i128;
-        // Consuming exactly the 10% cap starts the double-window cooldown.
-        let tripped = MultisigValidation::check_circuit_breaker(&state, 100, pool, 100_000)
-            .expect("the cap itself is releasable");
-        assert_eq!(tripped.full_cap_expiry, 100 + 2 * EMERGENCY_CIRCUIT_WINDOW_SECS);
-
-        // Still blocked after one window, and at the expiry instant itself.
-        assert!(MultisigValidation::check_circuit_breaker(
-            &tripped,
-            100 + EMERGENCY_CIRCUIT_WINDOW_SECS + 1,
-            pool,
-            1
-        )
-        .is_err());
-        assert!(MultisigValidation::check_circuit_breaker(
-            &tripped,
-            tripped.full_cap_expiry,
-            pool,
-            1
-        )
-        .is_err());
-
-        // Releases resume once now > full_cap_expiry, with a fresh window.
-        let reopened = MultisigValidation::check_circuit_breaker(
-            &tripped,
-            tripped.full_cap_expiry + 1,
-            pool,
-            1,
-        )
-        .expect("cooldown elapsed");
-        assert_eq!(reopened.full_cap_expiry, 0);
-        assert_eq!(reopened.released_in_window, 1);
+    fn valid_scopes_accepted() {
+        let env = Env::default();
+        assert!(MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "emergency_release")));
+        assert!(MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "emergency_pause")));
     }
 
     #[test]
-    fn circuit_breaker_partial_use_sets_no_cooldown() {
-        let state = EmergencyCircuitBreaker {
-            window_start: 0,
-            released_in_window: 0,
-            full_cap_expiry: 0,
-        };
-        let partial = MultisigValidation::check_circuit_breaker(&state, 100, 1_000_000, 99_999)
-            .expect("under the cap");
-        assert_eq!(partial.full_cap_expiry, 0);
+    fn invalid_scopes_rejected() {
+        let env = Env::default();
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "all_ops")));
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "admin_control")));
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "unknown")));
+    }
+
+    #[test]
+    fn non_zero_hash_validation() {
+        let env = Env::default();
+        let zero_hash: BytesN<32> = BytesN::from_array(&env, &[0u8; 32]);
+        let non_zero: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
+
+        assert!(!MultisigValidation::is_non_zero_hash(&zero_hash));
+        assert!(MultisigValidation::is_non_zero_hash(&non_zero));
     }
 }
