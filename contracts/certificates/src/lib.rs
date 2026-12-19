@@ -54,6 +54,7 @@ pub struct CertificateRecord {
     pub skill: Symbol,
     pub sessions_completed: u32,
     pub issued_at: u64,
+    pub issued_by: Address,
     pub revoked: bool,
     pub revocation_reason: Option<BytesN<32>>,
     pub session_id: Symbol,
@@ -276,6 +277,7 @@ impl Certificates {
             skill: skill.clone(),
             sessions_completed: sessions.len(),
             issued_at,
+            issued_by: backend.clone(),
             revoked: false,
             revocation_reason: None,
             session_id: session_id.clone(),
@@ -465,6 +467,21 @@ impl Certificates {
         (!cert.revoked, cert)
     }
 
+    /// Verify certificate issuer against backend contract.
+    pub fn verify_issuer(env: Env, cert_id: u64) -> (bool, Address) {
+        let cert: CertificateRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Cert(cert_id))
+            .expect("cert not found");
+        let backend: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Backend)
+            .expect("not initialized");
+        (cert.issued_by == backend, cert.issued_by)
+    }
+
     pub fn get_certificates_by_learner(env: Env, learner: Address) -> Vec<CertificateRecord> {
         load_certs(&env, &DataKey::LearnerCerts(learner))
     }
@@ -598,6 +615,7 @@ impl Certificates {
             skill: skill.clone(),
             sessions_completed: sessions.len(),
             issued_at,
+            issued_by: backend.clone(),
             revoked: false,
             revocation_reason: None,
             session_id: session_id.clone(),
