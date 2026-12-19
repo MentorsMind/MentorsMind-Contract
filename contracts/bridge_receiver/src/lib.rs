@@ -1,7 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token, Address, BytesN, Env, IntoVal, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env, IntoVal,
+    Symbol, Vec,
 };
 use shared::{
     l2_finality_reached,
@@ -77,12 +78,29 @@ pub struct BridgeMessage {
 pub const CHAIN_ETHEREUM: u32 = 2;
 pub const CHAIN_SOLANA: u32 = 1;
 pub const CHAIN_BSC: u32 = 4;
+pub const MAX_BRIDGE_PAYLOAD_BYTES: u32 = 1024;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    PayloadTooLarge = 1,
+}
 
 #[contract]
 pub struct BridgeReceiver;
 
 #[contractimpl]
 impl BridgeReceiver {
+    /// Receive a raw bridge payload, rejecting payloads larger than the bridge limit.
+    pub fn receive_message(env: Env, payload: Bytes) -> Result<(), Error> {
+        if payload.len() > MAX_BRIDGE_PAYLOAD_BYTES {
+            return Err(Error::PayloadTooLarge);
+        }
+
+        Ok(())
+    }
+
     /// Initialize the bridge contract
     pub fn init(env: Env, admin: Address) {
         let config = BridgeConfig {
@@ -650,7 +668,20 @@ mod test {
     use shared::record_governance_proposal_passed;
     use soroban_sdk::testutils::Address as _;
     use soroban_sdk::testutils::Ledger;
-    use soroban_sdk::BytesN;
+    use soroban_sdk::{Bytes, BytesN};
+
+    #[test]
+    fn test_receive_message_rejects_oversized_payload() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, BridgeReceiver);
+        let client = BridgeReceiverClient::new(&env, &contract_id);
+        let payload = Bytes::from_slice(&env, &[0u8; (MAX_BRIDGE_PAYLOAD_BYTES + 1) as usize]);
+
+        assert_eq!(
+            client.try_receive_message(&payload),
+            Err(Ok(Error::PayloadTooLarge))
+        );
+    }
 
     fn create_wrapped_token(env: &Env, admin: &Address) -> Address {
         env.register_stellar_asset_contract_v2(admin.clone())
