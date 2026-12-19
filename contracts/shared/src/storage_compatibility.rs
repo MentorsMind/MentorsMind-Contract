@@ -245,6 +245,25 @@ impl CompatibilityValidator {
         }
     }
 
+    /// Detects a storage version bump from `old_schema` to `new_schema` and
+    /// calls the contract's registered [`MigrationCallback`] `C` exactly once.
+    ///
+    /// Returns `Ok(false)` without calling anything when the version is
+    /// unchanged. A bump that fails [`Self::check_backward_compatible`] returns
+    /// its error and the callback is not called.
+    pub fn migrate_on_version_bump<C: MigrationCallback>(
+        env: &Env,
+        old_schema: &StorageLayoutSchema,
+        new_schema: &StorageLayoutSchema,
+    ) -> Result<bool, CompatibilityError> {
+        if new_schema.version == old_schema.version {
+            return Ok(false);
+        }
+        Self::check_backward_compatible(env, old_schema, new_schema)?;
+        C::migrate(env, old_schema.version, new_schema.version);
+        Ok(true)
+    }
+
     /// Fast validation check returning `Result<(), CompatibilityError>`.
     pub fn check_backward_compatible(
         env: &Env,
@@ -271,6 +290,19 @@ impl CompatibilityValidator {
 
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Migration callback
+// ---------------------------------------------------------------------------
+
+/// Implemented by a contract to migrate its own storage when the schema
+/// version is bumped. Register it by passing the implementing type to
+/// [`CompatibilityValidator::migrate_on_version_bump`], which calls it once
+/// per bump.
+pub trait MigrationCallback {
+    /// Migrates storage from `from_version` to `to_version`.
+    fn migrate(env: &Env, from_version: u32, to_version: u32);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +336,54 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
     use soroban_sdk::{symbol_short, vec, Env};
+
+    static BUMP_CALLS: AtomicU32 = AtomicU32::new(0);
+    static BUMP_FROM_TO: AtomicU32 = AtomicU32::new(0);
+    static NO_BUMP_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    struct RecordingMigration;
+
+    impl MigrationCallback for RecordingMigration {
+        fn migrate(_env: &Env, from_version: u32, to_version: u32) {
+            BUMP_CALLS.fetch_add(1, Ordering::SeqCst);
+            BUMP_FROM_TO.store(from_version * 100 + to_version, Ordering::SeqCst);
+        }
+    }
+
+    struct UnusedMigration;
+
+    impl MigrationCallback for UnusedMigration {
+        fn migrate(_env: &Env, _from_version: u32, _to_version: u32) {
+            NO_BUMP_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn schema_at(env: &Env, version: u32, extra_field: bool) -> StorageLayoutSchema {
+        let admin = StorageField {
+            name: symbol_short!("admin"),
+            field_type: StorageFieldType::Address,
+            slot_index: 0,
+            deprecated: false,
+        };
+        let fields = if extra_field {
+            let fee = StorageField {
+                name: symbol_short!("fee"),
+                field_type: StorageFieldType::U32,
+                slot_index: 1,
+                deprecated: false,
+            };
+            vec![env, admin, fee]
+        } else {
+            vec![env, admin]
+        };
+        StorageLayoutSchema {
+            version,
+            schema_hash: CompatibilityValidator::compute_schema_hash(env, &fields),
+            fields,
+        }
+    }
 
     fn make_test_field(name: Symbol, field_type: StorageFieldType, slot_index: u32) -> StorageField {
         StorageField {
@@ -406,5 +485,27 @@ mod tests {
         let report = CompatibilityValidator::validate_compatibility(&env, &schema_v1, &schema_v2);
         assert!(!report.is_compatible);
         assert_eq!(report.mismatches.len(), 2);
+    }
+
+    #[test]
+    fn test_version_bump_1_to_2_runs_the_registered_callback_once() {
+        let env = Env::default();
+        let v1 = schema_at(&env, 1, false);
+        let v2 = schema_at(&env, 2, true);
+
+        let ran = CompatibilityValidator::migrate_on_version_bump::<RecordingMigration>(&env, &v1, &v2);
+        assert_eq!(ran, Ok(true));
+        assert_eq!(BUMP_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(BUMP_FROM_TO.load(Ordering::SeqCst), 102);
+    }
+
+    #[test]
+    fn test_unchanged_version_does_not_run_the_callback() {
+        let env = Env::default();
+        let v1 = schema_at(&env, 1, false);
+
+        let ran = CompatibilityValidator::migrate_on_version_bump::<UnusedMigration>(&env, &v1, &v1);
+        assert_eq!(ran, Ok(false));
+        assert_eq!(NO_BUMP_CALLS.load(Ordering::SeqCst), 0);
     }
 }

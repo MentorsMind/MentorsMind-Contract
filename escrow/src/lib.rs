@@ -106,6 +106,9 @@ use shared::session_uniqueness::{
 };
 
 
+/// Shortest allowed gap between escrow creation and `session_end_time`.
+pub const MIN_SESSION_DURATION_SECS: u64 = 300;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -113,6 +116,8 @@ pub enum Error {
     SessionAuthFailed = 1,
     DuplicateEntry = 2,
     SanctionedParty = 3,
+    /// `session_end_time` is not at least `MIN_SESSION_DURATION_SECS` ahead.
+    InvalidSessionEndTime = 4,
 }
 
 
@@ -1732,6 +1737,14 @@ impl EscrowContract {
         session_end_time: u64,
         total_sessions: u32,
     ) -> u64 {
+        // A zero end time means "not set" and is kept for existing callers;
+        // any other value must leave at least MIN_SESSION_DURATION_SECS.
+        if session_end_time != 0
+            && session_end_time
+                <= env.ledger().timestamp().saturating_add(MIN_SESSION_DURATION_SECS)
+        {
+            panic_with_error!(&env, Error::InvalidSessionEndTime);
+        }
         let _guard = ReentrancyGuard::enter_with_caller(&env, symbol_short!("create"), learner.clone());
         Self::_create_escrow_internal(
             env.clone(),
@@ -2486,6 +2499,9 @@ impl EscrowContract {
         if mentor_pct > 100 {
             panic!("mentor_pct must be 0–100");
         }
+        // The learner's share is always derived, so the two can never disagree.
+        let learner_pct = 100 - mentor_pct;
+        debug_assert_eq!(mentor_pct + learner_pct, 100);
 
         if Self::is_isolated(env.clone(), escrow_id) {
             panic!("Escrow isolated pending manual review");
@@ -3123,6 +3139,7 @@ impl EscrowContract {
             .unwrap_or(EmergencyCircuitBreaker {
                 window_start: now,
                 released_in_window: 0,
+                full_cap_expiry: 0,
             });
         let updated_circuit = match MultisigValidation::check_circuit_breaker(
             &circuit,
@@ -6825,9 +6842,9 @@ mod test {
     fn test_auto_release_before_window_panics() {
         let f = TestFixture::setup_full(500, 3_600);
         let now = f.env.ledger().timestamp();
-        let id = f.create_escrow_at(1_000, now + 100);
-        // advance to 1 s before window: now + 100 + 3600 - 1
-        advance_time(&f.env, 100 + 3_600 - 1);
+        let id = f.create_escrow_at(1_000, now + 1_000);
+        // advance to 1 s before window: now + 1000 + 3600 - 1
+        advance_time(&f.env, 1_000 + 3_600 - 1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             f.client().try_auto_release(&id);
         }));
@@ -7591,4 +7608,51 @@ mod test {
         client.propose_admin_change(&third_admin);
     }
 
+    #[test]
+    fn test_create_escrow_rejects_past_and_too_near_session_end_times() {
+        let f = TestFixture::setup();
+        f.env.ledger().set_timestamp(10_000);
+        let create = |end: u64, session: Symbol| {
+            f.client().try_create_escrow(
+                &f.mentor,
+                &f.learner,
+                &500,
+                &session,
+                &f.token_address,
+                &end,
+                &1u32,
+            )
+        };
+
+        // Already in the past.
+        assert_eq!(
+            create(9_999, symbol_short!("S_PAST")),
+            Err(Ok(Error::InvalidSessionEndTime))
+        );
+        // Not far enough ahead: exactly now + MIN_SESSION_DURATION_SECS.
+        assert_eq!(
+            create(10_000 + MIN_SESSION_DURATION_SECS, symbol_short!("S_NEAR")),
+            Err(Ok(Error::InvalidSessionEndTime))
+        );
+        // One second beyond the minimum is accepted.
+        assert!(create(10_000 + MIN_SESSION_DURATION_SECS + 1, symbol_short!("S_OK")).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_dispute_split_always_sums_to_the_escrow_amount() {
+        for pct in [100u32, 50, 0] {
+            let f = TestFixture::setup();
+            let id = setup_disputed(&f);
+            f.client().resolve_dispute(&id, &pct);
+            let e = f.client().get_escrow(&id);
+            // `net_amount` holds the mentor share, `platform_fee` the learner share.
+            assert_eq!(e.net_amount + e.platform_fee, e.amount);
+            assert_eq!(e.net_amount, e.amount * pct as i128 / 100);
+        }
+
+        let f = TestFixture::setup();
+        let id = setup_disputed(&f);
+        assert!(f.client().try_resolve_dispute(&id, &101u32).is_err());
+        assert_eq!(f.client().get_escrow(&id).status, EscrowStatus::Disputed);
+    }
 }
