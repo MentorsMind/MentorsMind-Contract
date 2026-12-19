@@ -53,7 +53,7 @@ jobs:
           toolchain: '1.85'
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -64,7 +64,7 @@ jobs:
             ${{ runner.os }}-cargo-reg-
 
       - name: Cache build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target
           key: ${{ runner.os }}-cargo-build-tools-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('tools/**/*.rs') }}
