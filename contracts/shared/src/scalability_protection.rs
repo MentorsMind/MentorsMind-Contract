@@ -200,6 +200,43 @@ pub fn distribute_resources_fairly(
     }
 }
 
+/// Windowed fair-allocation decision (#1572).
+///
+/// `window_history` holds `(timestamp, granted_share_bps)` for each earlier
+/// grant to the same requester; the caller owns that storage. Grants older than
+/// `RESOURCE_BURST_WINDOW_SECS` are ignored. The requester's cumulative share in
+/// the window, including this request, is capped at `FAIR_ALLOCATION_MAX_SHARE_BPS`.
+pub fn distribute_resources_fairly_windowed(
+    env: &Env,
+    requested_units: u32,
+    total_requested_units: u32,
+    window_history: &Vec<(u64, u32)>,
+) -> FairResourceAllocation {
+    let base = distribute_resources_fairly(env, requested_units, total_requested_units);
+    if base.reason == Symbol::new(env, "no_demand") {
+        return base;
+    }
+
+    let now = env.ledger().timestamp();
+    let mut prior_bps: u32 = 0;
+    for (ts, share) in window_history.iter() {
+        if now.saturating_sub(ts) < RESOURCE_BURST_WINDOW_SECS {
+            prior_bps = prior_bps.saturating_add(share);
+        }
+    }
+
+    let cumulative = prior_bps.saturating_add(base.granted_share_bps);
+    if cumulative > FAIR_ALLOCATION_MAX_SHARE_BPS {
+        let remaining = FAIR_ALLOCATION_MAX_SHARE_BPS.saturating_sub(prior_bps);
+        return FairResourceAllocation {
+            granted_share_bps: remaining,
+            throttled: true,
+            reason: Symbol::new(env, "window_share_capped"),
+        };
+    }
+    base
+}
+
 // ---------------------------------------------------------------------------
 // Automatic intervention & restoration
 // ---------------------------------------------------------------------------
@@ -245,4 +282,36 @@ pub fn compute_scalability_intervention(
 /// fair allocation automatically restored.
 pub fn is_performance_restoration_eligible(record: &PerformanceInterventionRecord, now: u64) -> bool {
     !record.intervene || now >= record.restoration_eligible_at
+}
+
+#[cfg(test)]
+mod windowed_allocation_tests {
+    use super::*;
+    use soroban_sdk::Env;
+
+    #[test]
+    fn test_window_accumulates_share_across_requests() {
+        let env = Env::default();
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        // Each request alone is 20% (2000 bps) and passes the per-request cap.
+        // Prior grant 2000 bps at t=950 is inside the 60s window, so 4000 total
+        // exceeds the 3000 bps cap and the request is throttled to the remainder.
+        let history = soroban_sdk::vec![&env, (950u64, 2_000u32)];
+        let decision = distribute_resources_fairly_windowed(&env, 200, 1_000, &history);
+        assert!(decision.throttled);
+        assert_eq!(decision.granted_share_bps, 1_000);
+    }
+
+    #[test]
+    fn test_grants_outside_window_do_not_count() {
+        let env = Env::default();
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        // Grant at t=900 is 100s old, outside the 60s burst window.
+        let history = soroban_sdk::vec![&env, (900u64, 2_000u32)];
+        let decision = distribute_resources_fairly_windowed(&env, 200, 1_000, &history);
+        assert!(!decision.throttled);
+        assert_eq!(decision.granted_share_bps, 2_000);
+    }
 }
