@@ -5,6 +5,8 @@ use shared::events::{
     evt_bounty_refunded, evt_bounty_verified,
 };
 use shared::health_reporter::{report_metric, MetricCategory};
+use shared::pause_guard::{require_not_paused_local, pause, unpause, set_pause_guardian};
+use shared::reentrancy_guard::ReentrancyGuard;
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env, IntoVal,
     Symbol, Val, Vec,
@@ -17,6 +19,7 @@ use soroban_sdk::{
 const DISPUTE_WINDOW: u64 = 48 * 60 * 60; // 48 hours in seconds
 const TTL_THRESHOLD: u32 = 500_000;
 const TTL_BUMP: u32 = 9_000_000; // large enough to survive test time jumps
+const BOUNTY_SCOPE: Symbol = symbol_short!("mm_bounty");
 
 // ---------------------------------------------------------------------------
 // Milestone types
@@ -49,6 +52,8 @@ pub enum DataKey {
     BountyLock(u32),
     /// Address of the health dashboard for metric reporting.
     HealthDashboard,
+    /// Guardian address for pause/unpause operations.
+    PauseGuardian,
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +170,8 @@ pub struct BountyContract;
 impl BountyContract {
     /// Initialize the contract with an admin and optional verification contract address.
     pub fn initialize(env: Env, admin: Address, verification_contract: Address) {
+        SecureStorageAccess::install_namespace(&env, &DataKey::NamespaceRoot, BOUNTY_SCOPE);
+
         if env.storage().persistent().has(&DataKey::Admin) {
             panic!("Already initialized");
         }
@@ -198,6 +205,23 @@ impl BountyContract {
         env.storage()
             .persistent()
             .set(&DataKey::HealthDashboard, &health_dashboard);
+    }
+
+    /// Set the pause guardian address. Admin only.
+    /// The guardian can call pause() and unpause() to control reward distribution.
+    pub fn set_pause_guardian(env: Env, admin: Address, guardian: Address) {
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        if stored_admin != admin {
+            panic!("Admin address mismatch");
+        }
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PauseGuardian, &guardian);
     }
 
     /// Post a new bounty with milestones. Transfers `reward` tokens from poster to this contract.
@@ -318,6 +342,7 @@ impl BountyContract {
         submission_hash: BytesN<32>,
         submission_uri_hash: BytesN<32>,
     ) {
+        let _guard = ReentrancyGuard::enter(&env, symbol_short!("BOUNTY"));
         learner.require_auth();
 
         // Validate evidence hashes are not zero
@@ -399,7 +424,7 @@ impl BountyContract {
     }
 
     /// Verified mentor confirms a learner completed the challenge.
-    /// Releases reward for all remaining unverified milestones to the learner.
+    /// Released reward for all remaining unverified milestones to the learner.
     /// First verified claim wins; subsequent calls panic.
     pub fn verify_completion(
         env: Env,
@@ -408,6 +433,7 @@ impl BountyContract {
         learner: Address,
         reviewer_notes_hash: BytesN<32>,
     ) {
+        let _guard = ReentrancyGuard::enter(&env, symbol_short!("BOUNTY"));
         let lock_key = DataKey::BountyLock(bounty_id);
         if env.storage().persistent().get(&lock_key).unwrap_or(false) {
             panic!("Bounty is locked");
@@ -415,6 +441,9 @@ impl BountyContract {
         env.storage().persistent().set(&lock_key, &true);
 
         mentor.require_auth();
+
+        // Check if contract is paused before allowing reward distribution
+        require_not_paused_local(&env);
 
         let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
         if reviewer_notes_hash == zero_hash {
@@ -524,6 +553,7 @@ impl BountyContract {
     }
 
     /// Verify a single milestone for a learner, releasing the proportional reward.
+    /// Verify a single milestone for a learner, releasing the proportional reward.
     /// Different learners can complete different milestones (collaborative bounties).
     pub fn verify_milestone(
         env: Env,
@@ -533,6 +563,7 @@ impl BountyContract {
         milestone_index: u32,
         reviewer_notes_hash: BytesN<32>,
     ) {
+        let _guard = ReentrancyGuard::enter(&env, symbol_short!("BOUNTY"));
         let lock_key = DataKey::BountyLock(bounty_id);
         if env.storage().persistent().get(&lock_key).unwrap_or(false) {
             panic!("Bounty is locked");
@@ -540,6 +571,9 @@ impl BountyContract {
         env.storage().persistent().set(&lock_key, &true);
 
         mentor.require_auth();
+
+        // Check if contract is paused before allowing reward distribution
+        require_not_paused_local(&env);
 
         let zero_hash = BytesN::from_array(&env, &[0u8; 32]);
         if reviewer_notes_hash == zero_hash {
@@ -1036,6 +1070,19 @@ mod test {
     }
 
     #[test]
+    fn test_initialize_installs_storage_namespace() {
+        let f = TestFixture::setup();
+        let namespace: StorageNamespace = f
+            .env
+            .storage()
+            .instance()
+            .get(&DataKey::NamespaceRoot)
+            .expect("Namespace root not installed");
+
+        assert_eq!(namespace.scope, BOUNTY_SCOPE);
+    }
+
+    #[test]
     fn test_claim_bounty() {
         let f = TestFixture::setup();
         let id = f.post_default_bounty();
@@ -1072,7 +1119,7 @@ mod test {
 
         let learner2 = Address::generate(&f.env);
         f.client().claim_bounty(&f.learner, &id);
-        f.client().claim_bounty(&learner2, &id);
+        f.client().claim_bounty(&learner2, &id, &BytesN::from_array(&f.env, &[7u8;32]), &BytesN::from_array(&f.env, &[6u8;32]));
 
         // Verify first learner
         f.client().verify_completion(&f.mentor, &id, &f.learner);
@@ -1393,7 +1440,7 @@ mod test {
         );
 
         f.client().claim_bounty(&f.learner, &id);
-        f.client().claim_bounty(&learner2, &id);
+        f.client().claim_bounty(&learner2, &id, &BytesN::from_array(&f.env, &[7u8;32]), &BytesN::from_array(&f.env, &[6u8;32]));
 
         // Learner1 completes milestone 0 (40% = 40_000)
         f.client().verify_milestone(&f.mentor, &id, &f.learner, &0u32);
@@ -1468,4 +1515,270 @@ mod test {
         assert_eq!(f.token().balance(&f.poster), 970_000); // 900k + 70k refund
         assert_eq!(f.token().balance(&f.bounty_id), 0);
     }
+
+    #[test]
+    fn test_stress_50_concurrent_claimants() {
+        let f = TestFixture::setup();
+        let id = f.post_default_bounty();
+
+        let num_claimants = 50;
+        let mut claimants = Vec::new(&f.env);
+
+        // Generate 50 different addresses and have them all claim the same bounty
+        for i in 0..num_claimants {
+            let claimant = Address::generate(&f.env);
+            claimants.push_back(claimant.clone());
+
+            // Each claimant claims the bounty with unique submission hashes
+            let submission_hash = BytesN::from_array(&f.env, &[(i as u8); 32]);
+            let uri_hash = BytesN::from_array(&f.env, &[(i as u8 + 1); 32]);
+
+            f.client().claim_bounty(&claimant, &id, &submission_hash, &uri_hash);
+        }
+
+        // Verify all 50 claims exist without collision
+        for i in 0..num_claimants {
+            let claimant = claimants.get(i).unwrap();
+            let claim = f.client().get_claim(&id, &claimant);
+            assert_eq!(claim.status, ClaimStatus::Pending);
+            assert_eq!(claim.learner, claimant);
+        }
+
+        // Verify bounty state is Claimed (not Verified yet)
+        let bounty = f.client().get_bounty(&id);
+        assert_eq!(bounty.status, BountyStatus::Claimed);
+        assert_eq!(bounty.winner, None);
+
+        // Verify the first claimant's claim can be verified and releases reward
+        let first_claimant = claimants.get(0).unwrap();
+        f.client()
+            .verify_completion(&f.mentor, &id, &first_claimant);
+
+        let bounty_after = f.client().get_bounty(&id);
+        assert_eq!(bounty_after.status, BountyStatus::Verified);
+        assert_eq!(bounty_after.winner, Some(first_claimant.clone()));
+
+        // Verify reward was transferred to first claimant
+        assert_eq!(f.token().balance(&first_claimant), 100_000);
+        assert_eq!(f.token().balance(&f.bounty_id), 0);
+
+        // Verify second claimant cannot claim again
+        let second_claimant = claimants.get(1).unwrap();
+        let second_claim = f.client().get_claim(&id, &second_claimant);
+        assert_eq!(second_claim.status, ClaimStatus::Pending);
+    }
 }
+
+    #[test]
+    fn test_set_pause_guardian() {
+        let f = TestFixture::setup();
+        let guardian = Address::generate(&f.env);
+        
+        // Set pause guardian as admin
+        f.client().set_pause_guardian(&f.admin, &guardian);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract paused")]
+    fn test_verify_completion_blocked_when_paused() {
+        let f = TestFixture::setup();
+        let guardian = Address::generate(&f.env);
+        
+        // Set pause guardian and pause the contract
+        f.client().set_pause_guardian(&f.admin, &guardian);
+        f.env.as_contract(&f.bounty_id, || {
+            pause(&f.env);
+        });
+
+        let id = f.post_default_bounty();
+        f.client().claim_bounty(&f.learner, &id);
+
+        // Attempt to verify while paused should panic
+        f.client().verify_completion(&f.mentor, &id, &f.learner);
+    }
+
+    #[test]
+    #[should_panic(expected = "contract paused")]
+    fn test_verify_milestone_blocked_when_paused() {
+        let f = TestFixture::setup();
+        let guardian = Address::generate(&f.env);
+        
+        // Set pause guardian and pause the contract
+        f.client().set_pause_guardian(&f.admin, &guardian);
+        f.env.as_contract(&f.bounty_id, || {
+            pause(&f.env);
+        });
+
+        let mut milestones = Vec::new(&f.env);
+        milestones.push_back(Milestone {
+            description_hash: BytesN::from_array(&f.env, &[1u8; 32]),
+            reward_bps: 5000,
+            completed: false,
+            completed_by: None,
+        });
+        milestones.push_back(Milestone {
+            description_hash: BytesN::from_array(&f.env, &[2u8; 32]),
+            reward_bps: 5000,
+            completed: false,
+            completed_by: None,
+        });
+
+        let id = f.client().post_bounty(
+            &f.poster,
+            &Symbol::new(&f.env, "Test"),
+            &BytesN::from_array(&f.env, &[0u8; 32]),
+            &100_000,
+            &f.token_id,
+            &f.deadline(),
+            &milestones,
+        );
+
+        f.client().claim_bounty(&f.learner, &id);
+
+        // Attempt to verify milestone while paused should panic
+        f.client().verify_milestone(&f.mentor, &id, &f.learner, &0u32);
+    }
+
+    #[test]
+    fn test_verify_completion_succeeds_after_unpause() {
+        let f = TestFixture::setup();
+        let guardian = Address::generate(&f.env);
+        
+        // Set pause guardian
+        f.client().set_pause_guardian(&f.admin, &guardian);
+        
+        // Pause the contract
+        f.env.as_contract(&f.bounty_id, || {
+            pause(&f.env);
+        });
+
+        let id = f.post_default_bounty();
+        f.client().claim_bounty(&f.learner, &id);
+
+        // Unpause the contract
+        f.env.as_contract(&f.bounty_id, || {
+            unpause(&f.env);
+        });
+
+        // Should now succeed
+        f.client().verify_completion(&f.mentor, &id, &f.learner);
+
+        let bounty = f.client().get_bounty(&id);
+        assert_eq!(bounty.status, BountyStatus::Verified);
+        assert_eq!(bounty.winner, Some(f.learner.clone()));
+
+        // Verify reward was transferred
+        assert_eq!(f.token().balance(&f.learner), 100_000);
+        assert_eq!(f.token().balance(&f.bounty_id), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "reentrant call detected")]
+    fn test_reentrant_claim_is_rejected() {
+        mod reentrant_token {
+            use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, Env};
+
+            #[contracttype]
+            pub enum TokenKey {
+                Balance(Address),
+                BountyContract,
+                BountyId,
+                Learner,
+                Submission,
+                Uri,
+            }
+
+            #[contract]
+            pub struct ReentrantToken;
+
+            #[contractimpl]
+            impl ReentrantToken {
+                pub fn configure(
+                    env: Env,
+                    bounty_contract: Address,
+                    bounty_id: u32,
+                    learner: Address,
+                    submission: BytesN<32>,
+                    uri: BytesN<32>,
+                ) {
+                    env.storage().persistent().set(&TokenKey::BountyContract, &bounty_contract);
+                    env.storage().persistent().set(&TokenKey::BountyId, &bounty_id);
+                    env.storage().persistent().set(&TokenKey::Learner, &learner);
+                    env.storage().persistent().set(&TokenKey::Submission, &submission);
+                    env.storage().persistent().set(&TokenKey::Uri, &uri);
+                }
+
+                pub fn mint(env: Env, to: Address, amount: i128) {
+                    let bal: i128 = env
+                        .storage()
+                        .persistent()
+                        .get(&TokenKey::Balance(to.clone()))
+                        .unwrap_or(0);
+                    env.storage().persistent().set(&TokenKey::Balance(to), &(bal + amount));
+                }
+
+                pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+                    let from_bal: i128 = env
+                        .storage()
+                        .persistent()
+                        .get(&TokenKey::Balance(from.clone()))
+                        .unwrap_or(0);
+                    if from_bal < amount {
+                        panic!("Insufficient balance");
+                    }
+                    env.storage()
+                        .persistent()
+                        .set(&TokenKey::Balance(from.clone()), &(from_bal - amount));
+                    let to_bal: i128 = env
+                        .storage()
+                        .persistent()
+                        .get(&TokenKey::Balance(to.clone()))
+                        .unwrap_or(0);
+                    env.storage()
+                        .persistent()
+                        .set(&TokenKey::Balance(to.clone()), &(to_bal + amount));
+
+                    let bounty_contract: Address = env
+                        .storage()
+                        .persistent()
+                        .get(&TokenKey::BountyContract)
+                        .unwrap();
+                    let bounty_id: u32 = env.storage().persistent().get(&TokenKey::BountyId).unwrap();
+                    let learner: Address = env.storage().persistent().get(&TokenKey::Learner).unwrap();
+                    let submission: BytesN<32> = env.storage().persistent().get(&TokenKey::Submission).unwrap();
+                    let uri: BytesN<32> = env.storage().persistent().get(&TokenKey::Uri).unwrap();
+
+                    let bounty_client = crate::BountyContractClient::new(&env, &bounty_contract);
+                    bounty_client.claim_bounty(&learner, &bounty_id, &submission, &uri);
+                }
+            }
+        }
+
+        let f = TestFixture::setup();
+        let reentrant_token_id = f.env.register_contract(None, reentrant_token::ReentrantToken);
+        let reentrant_token = reentrant_token::ReentrantTokenClient::new(&f.env, &reentrant_token_id);
+        reentrant_token.mint(&f.poster, &100_000);
+
+        let mut ms = Vec::new(&f.env);
+        ms.push_back(Milestone {
+            description_hash: BytesN::from_array(&f.env, &[1u8; 32]),
+            reward_bps: 10000,
+            completed: false,
+            completed_by: None,
+        });
+
+        let id = f.client().post_bounty(
+            &f.poster,
+            &Symbol::new(&f.env, "Soroban"),
+            &BytesN::from_array(&f.env, &[0u8; 32]),
+            &100_000,
+            &reentrant_token_id,
+            &f.deadline(),
+            &ms,
+        );
+
+        let submission = BytesN::from_array(&f.env, &[9u8; 32]);
+        let uri = BytesN::from_array(&f.env, &[8u8; 32]);
+        reentrant_token.configure(&f.bounty_id, &id, &f.learner, &submission, &uri);
+        f.client().claim_bounty(&f.learner, &id, &submission, &uri);
+    }

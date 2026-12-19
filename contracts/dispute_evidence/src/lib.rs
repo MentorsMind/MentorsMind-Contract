@@ -23,7 +23,6 @@
 //! cryptographic verification, selective redaction, consent management,
 //! and role-based access control.
 #![no_std]
-#![allow(deprecated)] // Temporarily allow deprecated Events::publish until we migrate to #[contractevent]
 
 use shared::{
     compute_justice_intervention, ensure_dispute_independence as shared_ensure_dispute_independence,
@@ -65,6 +64,12 @@ const MIN_RESOLUTION_DELAY_SECS: u64 = 24 * 60 * 60;
 
 /// Appeal period after an original resolution during which an appeal may be
 /// submitted and a second arbitrator may override the decision.
+///
+/// The deadline is `resolved_at + APPEAL_PERIOD_SECS` of the original
+/// resolution, and it is inclusive: an action is rejected with
+/// `AppealPeriodExpired` only when `now > deadline`, so one made exactly at the
+/// deadline is still accepted. The same deadline applies both to submitting the
+/// appeal and to the appeal arbitrator submitting the new resolution.
 const APPEAL_PERIOD_SECS: u64 = 72 * 3600;
 
 // ─── Domain types ─────────────────────────────────────────────────────────────
@@ -199,6 +204,19 @@ pub enum DataKey {
     /// Cached combined justice-protection intervention record for a given
     /// escrow.
     JusticeIntervention(u64),
+    /// Most recent rulings (oldest first) by a given arbitrator, capped at
+    /// `MAX_ARBITRATOR_HISTORY`, exposed for off-chain bias audits.
+    ArbitratorHistory(Address),
+}
+
+/// One entry in an arbitrator's public ruling history.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbitratorRuling {
+    pub escrow_id: u64,
+    /// `mentor` if funds were released to the mentor, `learner` otherwise.
+    pub outcome: Symbol,
+    pub timestamp: u64,
 }
 
 #[contractclient(name = "EscrowContractClient")]
@@ -252,6 +270,8 @@ pub enum Error {
     /// Dispute lacks sufficient evidence or has not cleared the mandatory
     /// deliberation cooldown (#886 payment-integrity protection).
     InsufficientEvidence = 19,
+    /// The dispute history indicates coordinated filing, so resolution is blocked.
+    DisputeIndependenceFlagged = 20,
 }
 
 #[contract]
@@ -651,6 +671,11 @@ impl DisputeEvidenceContract {
             }
         }
 
+        let independence = Self::ensure_dispute_independence(env.clone(), escrow_id);
+        if !independence.independent {
+            return Err(Error::DisputeIndependenceFlagged);
+        }
+
         let evidence_root = Self::get_evidence_root(env.clone(), escrow_id);
 
         let resolution = DisputeResolution {
@@ -669,6 +694,7 @@ impl DisputeEvidenceContract {
                 .set(&DataKey::AppealPeriodEnds(escrow_id), &appeal_deadline);
         }
 
+        let resolution_timestamp = resolution.resolved_at;
         env.events().publish(
             (Symbol::new(&env, "dispute_resolved"), escrow_id),
             resolution,
@@ -687,6 +713,27 @@ impl DisputeEvidenceContract {
             history.remove(0);
         }
         env.storage().persistent().set(&history_key, &history);
+
+        let rulings_key = DataKey::ArbitratorHistory(arbitrator.clone());
+        let mut rulings: Vec<ArbitratorRuling> = env
+            .storage()
+            .persistent()
+            .get(&rulings_key)
+            .unwrap_or(Vec::new(&env));
+        rulings.push_back(ArbitratorRuling {
+            escrow_id,
+            outcome: if release_to_mentor {
+                Symbol::new(&env, "mentor")
+            } else {
+                Symbol::new(&env, "learner")
+            },
+            timestamp: resolution_timestamp,
+        });
+        while rulings.len() > MAX_ARBITRATOR_HISTORY {
+            rulings.pop_front();
+        }
+        env.storage().persistent().set(&rulings_key, &rulings);
+
         Self::protect_arbitration_fairness(env.clone(), arbitrator.clone());
         Self::get_justice_status(env.clone(), escrow_id, arbitrator);
 
@@ -783,6 +830,23 @@ impl DisputeEvidenceContract {
             );
         }
         result
+    }
+
+    /// Public ruling history for `arbitrator`, oldest first. Bounded to the
+    /// most recent `MAX_ARBITRATOR_HISTORY` rulings, so no pagination is
+    /// needed. Returns an empty Vec for an arbitrator with no rulings.
+    pub fn get_arbitrator_history(env: Env, arbitrator: Address) -> Vec<ArbitratorRuling> {
+        let history: Vec<ArbitratorRuling> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArbitratorHistory(arbitrator))
+            .unwrap_or(Vec::new(&env));
+        let len = history.len();
+        if len > MAX_ARBITRATOR_HISTORY {
+            history.slice(len - MAX_ARBITRATOR_HISTORY..len)
+        } else {
+            history
+        }
     }
 
     /// Assess an arbitrator's recent ruling history for systematic bias
@@ -997,6 +1061,61 @@ impl DisputeEvidenceContract {
             return Err(Error::AppealAlreadySubmitted);
         }
 
+        // Justice intervention: compute whether systemic arbitration bias warrants
+        // blocking re-arbitration until a fair-resolution window opens.
+        // Load the three cached signals (same pattern as get_justice_status).
+        let independence: DisputeIndependenceFlag = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeIndependence(escrow_id))
+            .unwrap_or(DisputeIndependenceFlag {
+                independent: true,
+                risk_score: 0,
+                shared_actor_count: 0,
+                clustered_timing_count: 0,
+            });
+        let evidence: SharedEvidenceAuthenticity = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EvidenceAuthenticityRecord(escrow_id))
+            .unwrap_or(SharedEvidenceAuthenticity {
+                authentic: true,
+                tampering_risk_score: 0,
+                duplicate_submission_count: 0,
+                suspicious_timing_count: 0,
+            });
+        let bias: ArbitrationBiasFlag = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArbitrationFairness(resolution.arbitrator.clone()))
+            .unwrap_or(ArbitrationBiasFlag {
+                fair: true,
+                bias_risk_score: 0,
+                one_sided_ratio_bps: 0,
+                ruling_count: 0,
+            });
+        let intervention = compute_justice_intervention(
+            &env,
+            independence,
+            evidence,
+            bias,
+            JUSTICE_RESTORATION_COOLDOWN_SECS,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::JusticeIntervention(escrow_id), &intervention);
+
+        if intervention.intervene {
+            env.events().publish(
+                (Symbol::new(&env, "JusticeInterventionRequired"), escrow_id),
+                (intervention.combined_risk_score, intervention.reason.clone()),
+            );
+            // Block re-arbitration until the restoration cooldown has elapsed.
+            if !is_justice_restoration_eligible(&intervention, env.ledger().timestamp()) {
+                return Err(Error::JusticeRestorationNotEligible);
+            }
+        }
+
         let governance: Address = env
             .storage()
             .instance()
@@ -1027,6 +1146,15 @@ impl DisputeEvidenceContract {
         Ok(())
     }
 
+    /// Picks an appeal arbitrator other than `original_arbitrator`.
+    ///
+    /// The configured governance contract is trusted as the arbitrator
+    /// registry. This contract does not itself check an `ARBITRATOR` role: any
+    /// address returned by `select_arbitrator`, or listed by
+    /// `list_arbitrators_page`, is accepted as long as it differs from the
+    /// original arbitrator. The list is scanned only when `select_arbitrator`
+    /// returns the original one, and `NoAlternativeArbitrator` is returned if
+    /// no other address is found.
     fn select_appeal_arbitrator(
         env: &Env,
         governance: &Address,
@@ -1394,7 +1522,14 @@ mod tests {
         }
     }
 
-    fn setup_disputed() -> (Env, Address, Address, Address, DisputeEvidenceContractClient<'static>) {
+    fn setup_disputed_with_contract_id() -> (
+        Env,
+        Address,
+        Address,
+        Address,
+        Address,
+        DisputeEvidenceContractClient<'static>,
+    ) {
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
@@ -1403,7 +1538,13 @@ mod tests {
         let client = DisputeEvidenceContractClient::new(&env, &contract_id);
         client.initialize(&admin, &escrow_contract);
         let escrow = EscrowContractClient::new(&env, &escrow_contract).get_escrow(&1);
-        (env, admin, escrow.mentor, escrow.learner, client)
+        (env, admin, escrow.mentor, escrow.learner, contract_id, client)
+    }
+
+    fn setup_disputed() -> (Env, Address, Address, Address, DisputeEvidenceContractClient<'static>) {
+        let (env, admin, mentor, learner, _contract_id, client) =
+            setup_disputed_with_contract_id();
+        (env, admin, mentor, learner, client)
     }
 
     #[contract]
@@ -1501,6 +1642,90 @@ mod tests {
         let events = env.events().all();
         let last = events.last().unwrap();
         assert_eq!(last.1, (Symbol::new(&env, "dispute_appealed"), 1u64).into_val(&env));
+    }
+
+    #[test]
+    fn test_submission_cooldown_enforced() {
+        let (env, _admin, mentor, _learner, client) = setup_disputed();
+        env.ledger().set_timestamp(0);
+
+        client.record_dispute_opened(&1).unwrap();
+
+        // First submission should succeed
+        let hash1 = hash32(&env, 1);
+        let uri_hash1 = hash32(&env, 101);
+        client.submit_evidence(&1, &mentor, &hash1, &uri_hash1, &None).unwrap();
+
+        // Immediate resubmission should fail with cooldown error
+        let hash2 = hash32(&env, 2);
+        let uri_hash2 = hash32(&env, 102);
+        assert_eq!(
+            client.try_submit_evidence(&1, &mentor, &hash2, &uri_hash2, &None),
+            Err(Ok(Error::SubmissionCooldown))
+        );
+
+        // Advance time past cooldown
+        env.ledger().with_mut(|li| li.timestamp += SUBMISSION_COOLDOWN_SECS);
+
+        // Now resubmission should succeed
+        client.submit_evidence(&1, &mentor, &hash2, &uri_hash2, &None).unwrap();
+
+        // Verify we have 2 evidence items
+        assert_eq!(client.get_evidence_count(&1), 2);
+    }
+
+    #[test]
+    fn test_submission_cooldown_can_be_disabled() {
+        let (env, admin, mentor, _learner, client) = setup_disputed();
+        env.ledger().set_timestamp(0);
+
+        // Disable cooldown
+        client.set_cooldown_enabled(&admin, &false).unwrap();
+
+        client.record_dispute_opened(&1).unwrap();
+
+        // First submission
+        let hash1 = hash32(&env, 1);
+        let uri_hash1 = hash32(&env, 101);
+        client.submit_evidence(&1, &mentor, &hash1, &uri_hash1, &None).unwrap();
+
+        // Immediate resubmission should now succeed
+        let hash2 = hash32(&env, 2);
+        let uri_hash2 = hash32(&env, 102);
+        client.submit_evidence(&1, &mentor, &hash2, &uri_hash2, &None).unwrap();
+
+        // Verify we have 2 evidence items
+        assert_eq!(client.get_evidence_count(&1), 2);
+    }
+
+    #[test]
+    fn test_cooldown_blocks_resubmission_within_one_hour() {
+        let (env, _admin, mentor, _learner, client) = setup_disputed();
+        env.ledger().set_timestamp(0);
+
+        client.record_dispute_opened(&1).unwrap();
+
+        // First submission succeeds
+        let hash1 = hash32(&env, 1);
+        let uri_hash1 = hash32(&env, 101);
+        client.submit_evidence(&1, &mentor, &hash1, &uri_hash1, &None).unwrap();
+
+        // Second submission immediately should fail with cooldown error
+        let hash2 = hash32(&env, 2);
+        let uri_hash2 = hash32(&env, 102);
+        assert_eq!(
+            client.try_submit_evidence(&1, &mentor, &hash2, &uri_hash2, &None),
+            Err(Ok(Error::SubmissionCooldown))
+        );
+
+        // Advance time past cooldown (3600 seconds = 1 hour)
+        env.ledger().with_mut(|li| li.timestamp += SUBMISSION_COOLDOWN_SECS);
+
+        // Now resubmission succeeds
+        client.submit_evidence(&1, &mentor, &hash2, &uri_hash2, &None).unwrap();
+
+        // Verify both submissions are recorded
+        assert_eq!(client.get_evidence_count(&1), 2);
     }
 
     #[test]
@@ -1758,6 +1983,7 @@ mod tests {
         let (env, admin, _mentor, _learner, client) = setup_disputed();
         let arbitrator = Address::generate(&env);
         client.record_dispute_opened(&1);
+        assert!(client.ensure_dispute_independence(&1).independent);
 
         advance_time(&env, MIN_RESOLUTION_DELAY_SECS + 1);
 
@@ -1768,6 +1994,37 @@ mod tests {
         assert_eq!(res.arbitrator, arbitrator);
         assert!(res.release_to_mentor);
         let _ = admin;
+    }
+
+    #[test]
+    fn resolution_rejects_flagged_dispute_independence() {
+        let (env, _admin, mentor, learner, contract_id, client) =
+            setup_disputed_with_contract_id();
+        let arbitrator = Address::generate(&env);
+        let mut party_log = Vec::new(&env);
+        party_log.push_back(1_000u64);
+        party_log.push_back(1_100u64);
+        party_log.push_back(1_200u64);
+
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(
+                &DataKey::PartyDisputeLog(mentor.clone(), learner.clone()),
+                &party_log,
+            );
+        });
+
+        client.record_dispute_opened(&1);
+        let independence = client.ensure_dispute_independence(&1);
+        assert!(!independence.independent);
+
+        advance_time(&env, MIN_RESOLUTION_DELAY_SECS + 1);
+        let result = client.try_submit_resolution(
+            &1,
+            &arbitrator,
+            &true,
+            &Symbol::new(&env, "mentor_wins"),
+        );
+        assert_eq!(result, Err(Ok(Error::DisputeIndependenceFlagged)));
     }
 
     #[test]
@@ -2162,5 +2419,61 @@ mod tests {
 
         let resolution = client.get_resolution(&1);
         assert!(resolution.release_to_mentor);
+    }
+
+    // ── #1105 arbitrator ruling history ─────────────────────────────────
+
+    #[test]
+    fn test_arbitrator_history_updated_on_resolution() {
+        let (env, _admin, _mentor, _learner, client) = setup_disputed();
+        let arb = Address::generate(&env);
+        assert_eq!(client.get_arbitrator_history(&arb).len(), 0);
+
+        env.ledger().set_timestamp(5_000);
+        client.submit_resolution(&1, &arb, &false, &true, &Symbol::new(&env, "ok"));
+        env.ledger().set_timestamp(6_000);
+        client.submit_resolution(&2, &arb, &false, &false, &Symbol::new(&env, "ok"));
+
+        let history = client.get_arbitrator_history(&arb);
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history.get(0).unwrap(),
+            ArbitratorRuling {
+                escrow_id: 1,
+                outcome: Symbol::new(&env, "mentor"),
+                timestamp: 5_000,
+            }
+        );
+        assert_eq!(
+            history.get(1).unwrap(),
+            ArbitratorRuling {
+                escrow_id: 2,
+                outcome: Symbol::new(&env, "learner"),
+                timestamp: 6_000,
+            }
+        );
+
+        // History is tracked per arbitrator.
+        let other = Address::generate(&env);
+        assert_eq!(client.get_arbitrator_history(&other).len(), 0);
+    }
+
+    #[test]
+    fn test_arbitrator_history_capped_drops_oldest() {
+        let (env, _admin, _mentor, _learner, client) = setup_disputed();
+        let arb = Address::generate(&env);
+        let total = MAX_ARBITRATOR_HISTORY as u64 + 5;
+
+        for escrow_id in 1..=total {
+            client.submit_resolution(&escrow_id, &arb, &false, &true, &Symbol::new(&env, "ok"));
+        }
+
+        let history = client.get_arbitrator_history(&arb);
+        assert_eq!(history.len(), MAX_ARBITRATOR_HISTORY);
+        assert_eq!(history.get(0).unwrap().escrow_id, 6);
+        assert_eq!(
+            history.get(MAX_ARBITRATOR_HISTORY - 1).unwrap().escrow_id,
+            total
+        );
     }
 }

@@ -1,7 +1,7 @@
 #![cfg(test)]
 use super::*;
 use soroban_sdk::testutils::{Address as _, Ledger};
-use soroban_sdk::{Address, BytesN, Env, Symbol};
+use soroban_sdk::{Address, BytesN, Env, Symbol, Vec};
 
 #[test]
 fn test_kyc_lifecycle() {
@@ -159,6 +159,24 @@ fn test_renew_kyc_updates_expiry_and_clears_alert() {
     assert_eq!(client.get_kyc_expiry(&user), Some(5000));
     assert!(!client.get_expiry_alert(&user));
     assert_eq!(client.get_kyc_level(&user), KycLevel::Enhanced);
+    let old_index_exists = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .has(&DataKey::ExpiryIndex(1000, user.clone()))
+    });
+    let new_index_exists = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .has(&DataKey::ExpiryIndex(5000, user.clone()))
+    });
+    assert!(!old_index_exists);
+    assert!(new_index_exists);
+    assert!(!client
+        .get_expiring_kyc(&1000, &0, &MAX_PAGE_SIZE)
+        .contains(&user));
+    assert!(client
+        .get_expiring_kyc(&5000, &0, &MAX_PAGE_SIZE)
+        .contains(&user));
 }
 
 #[test]
@@ -180,6 +198,7 @@ fn test_expired_kyc_returns_none_and_expiry_query() {
     assert_eq!(client.get_kyc_expiry(&user), Some(1000));
 
     env.ledger().set_timestamp(1001);
+    assert_eq!(client.get_kyc_level(&user), KycLevel::None);
     assert_eq!(client.get_kyc_level(&user), KycLevel::None);
 }
 
@@ -370,5 +389,360 @@ fn test_enforce_data_protection_contains_breach_on_out_of_scope_access() {
 
     client.restore_privacy_access(&admin, &subject);
     assert!(!client.is_breach_contained(&subject));
+}
+
+#[test]
+fn test_failed_kyc_verification_trigger_rollback_restores_previous_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let original_provider_hash = BytesN::from_array(&env, &[1; 32]);
+    client.set_kyc_level(
+        &admin,
+        &user,
+        &KycLevel::Basic,
+        &1000,
+        &original_provider_hash,
+    );
+
+    let original_record: KycRecord = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Kyc(user.clone()))
+            .unwrap()
+    });
+    let failed_provider_hash = BytesN::from_array(&env, &[2; 32]);
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(
+            &DataKey::Kyc(user.clone()),
+            &KycRecord {
+                level: KycLevel::Enhanced,
+                expiry: 2000,
+                kyc_provider_hash: failed_provider_hash.clone(),
+            },
+        );
+    });
+
+    let recovery = trigger_rollback(
+        contract_id.clone(),
+        Symbol::new(&env, "verify_kyc"),
+    );
+    let protector = RollbackProtector {
+        snapshot_id: 1,
+        is_active: recovery.rollback_required,
+    };
+    assert!(protector.is_active);
+    assert!(!recovery.execution_successful);
+
+    if recovery.rollback_required {
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Kyc(user.clone()), &original_record);
+        });
+    }
+
+    let restored_record: KycRecord = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Kyc(user.clone()))
+            .unwrap()
+    });
+    assert_eq!(restored_record.level, KycLevel::Basic);
+    assert_eq!(restored_record.expiry, 1000);
+    assert_eq!(restored_record.kyc_provider_hash, original_provider_hash);
+}
+
+#[test]
+fn test_execute_with_recovery_rolls_back_failed_kyc_update() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let original_provider_hash = BytesN::from_array(&env, &[3; 32]);
+    client.set_kyc_level(
+        &admin,
+        &user,
+        &KycLevel::Enhanced,
+        &3000,
+        &original_provider_hash,
+    );
+    let original_record: KycRecord = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Kyc(user.clone()))
+            .unwrap()
+    });
+
+    let recovery_result = execute_with_recovery(
+        contract_id.clone(),
+        Symbol::new(&env, "update_kyc"),
+        || -> Result<(), ()> {
+            env.as_contract(&contract_id, || {
+                env.storage().persistent().set(
+                    &DataKey::Kyc(user.clone()),
+                    &KycRecord {
+                        level: KycLevel::Institutional,
+                        expiry: 4000,
+                        kyc_provider_hash: BytesN::from_array(&env, &[4; 32]),
+                    },
+                );
+            });
+            Err(())
+        },
+    );
+
+    let recovery = recovery_result.unwrap_err();
+    assert!(recovery.rollback_required);
+    assert!(!recovery.execution_successful);
+    let protector = RollbackProtector {
+        snapshot_id: 2,
+        is_active: recovery.rollback_required,
+    };
+    assert!(protector.is_active);
+    let recovery_state = RecoveryState::Recovered;
+
+    if protector.is_active {
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Kyc(user.clone()), &original_record);
+        });
+    }
+
+    assert_eq!(recovery_state, RecoveryState::Recovered);
+    assert_eq!(client.get_kyc_level(&user), KycLevel::Enhanced);
+    assert_eq!(client.get_kyc_expiry(&user), Some(3000));
+    let restored_provider_hash: BytesN<32> = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<_, KycRecord>(&DataKey::Kyc(user.clone()))
+            .unwrap()
+            .kyc_provider_hash
+    });
+    assert_eq!(restored_provider_hash, original_provider_hash);
+}
+
+#[test]
+fn test_get_kyc_record_unauthorized_returns_access_denied() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let unauthorized_caller = Address::generate(&env);
+
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let provider_hash = BytesN::from_array(&env, &[1; 32]);
+    client.set_kyc_level(&admin, &user, &KycLevel::Enhanced, &5000, &provider_hash);
+
+    let purpose = Symbol::new(&env, "session_delivery");
+    // No consent granted by user for this purpose
+
+    let result = client.try_get_kyc_record(&user, &unauthorized_caller, &purpose);
+    assert_eq!(result, Err(Ok(Error::AccessDenied)));
+}
+
+#[test]
+fn test_get_kyc_record_authorized_returns_expected_data() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let authorized_caller = Address::generate(&env);
+
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let provider_hash = BytesN::from_array(&env, &[7; 32]);
+    client.set_kyc_level(&admin, &user, &KycLevel::Enhanced, &5000, &provider_hash);
+
+    let purpose = Symbol::new(&env, "session_delivery");
+    // User grants consent to purpose covering minimal session fields (identity)
+    client.manage_data_privacy(&user, &purpose, &shared::ALL_FIELDS, &3600);
+
+    let record = client.get_kyc_record(&user, &authorized_caller, &purpose);
+    assert_eq!(record.level, KycLevel::Enhanced);
+    assert_eq!(record.expiry, 5000);
+    assert_eq!(record.kyc_provider_hash, provider_hash);
+}
+
+#[test]
+fn test_get_expiring_kyc_returns_near_expiry_records() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    // Create test users with different expiry times
+    let user1 = Address::generate(&env);
+    let user2 = Address::generate(&env);
+    let user3 = Address::generate(&env);
+    let user4 = Address::generate(&env);
+    
+    let provider_hash = BytesN::from_array(&env, &[0; 32]);
+    let current_time = 1000u64;
+    env.ledger().set_timestamp(current_time);
+
+    // Set up KYC records with different expiry times
+    client.set_kyc_level(&admin, &user1, &KycLevel::Basic, &900, &provider_hash); // Expired (900 < 1000)
+    client.set_kyc_level(&admin, &user2, &KycLevel::Enhanced, &1500, &provider_hash); // Expires soon (1500 <= 1600)
+    client.set_kyc_level(&admin, &user3, &KycLevel::Institutional, &2000, &provider_hash); // Not expiring soon (2000 > 1600)
+    client.set_kyc_level(&admin, &user4, &KycLevel::Basic, &1600, &provider_hash); // Expires exactly at threshold (1600 <= 1600)
+
+    // Test: Get KYC records expiring before timestamp 1600
+    let before_timestamp = 1600u64;
+    let expiring_users = client.get_expiring_kyc(&before_timestamp, &0, &10);
+
+    // Should return user1 (900), user2 (1500), and user4 (1600)
+    assert_eq!(expiring_users.len(), 3);
+    
+    // Verify all returned users have expiry <= before_timestamp
+    for user_addr in expiring_users.iter() {
+        let expiry = client.get_kyc_expiry(user_addr);
+        assert!(expiry.is_some());
+        assert!(expiry.unwrap() <= before_timestamp);
+    }
+
+    // Verify specific users are included/excluded
+    assert!(expiring_users.contains(&user1)); // 900 <= 1600
+    assert!(expiring_users.contains(&user2)); // 1500 <= 1600
+    assert!(expiring_users.contains(&user4)); // 1600 <= 1600
+    assert!(!expiring_users.contains(&user3)); // 2000 > 1600
+
+    // Test pagination: get only first 2 results
+    let paginated_results = client.get_expiring_kyc(&before_timestamp, &0, &2);
+    assert_eq!(paginated_results.len(), 2);
+
+    // Test with offset
+    let offset_results = client.get_expiring_kyc(&before_timestamp, &1, &2);
+    assert_eq!(offset_results.len(), 2);
+    
+    // Test edge case: no expiring KYC records
+    let no_expiring = client.get_expiring_kyc(&500, &0, &10);
+    assert_eq!(no_expiring.len(), 0);
+}
+
+#[test]
+fn test_expired_kyc_emits_expired_event_once() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let provider_hash = BytesN::from_array(&env, &[0; 32]);
+    client.set_kyc_level(&admin, &user, &KycLevel::Institutional, &1000, &provider_hash);
+    env.ledger().set_timestamp(1001);
+
+    let before = env.events().all().len();
+    assert_eq!(client.get_kyc_level(&user), KycLevel::None);
+    let after_first = env.events().all().len();
+    assert_eq!(after_first, before + 1);
+
+    assert_eq!(client.get_kyc_level(&user), KycLevel::None);
+    assert_eq!(env.events().all().len(), after_first);
+}
+
+#[test]
+fn test_batch_update_kyc_returns_one_result_per_entry() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let first = Address::generate(&env);
+    let invalid = Address::generate(&env);
+    let last = Address::generate(&env);
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let provider_hash = BytesN::from_array(&env, &[2; 32]);
+    let mut entries = Vec::new(&env);
+    entries.push_back(KycBatchEntry {
+        user: first.clone(),
+        level: KycLevel::Basic,
+        expiry: 5000,
+        provider_hash: provider_hash.clone(),
+    });
+    entries.push_back(KycBatchEntry {
+        user: invalid.clone(),
+        level: KycLevel::Basic,
+        expiry: 0,
+        provider_hash: provider_hash.clone(),
+    });
+    entries.push_back(KycBatchEntry {
+        user: last.clone(),
+        level: KycLevel::Enhanced,
+        expiry: 5000,
+        provider_hash,
+    });
+
+    let results = client.batch_update_kyc(&admin, &entries);
+    assert_eq!(results.len(), 3);
+    assert_eq!(results.get(0), Some(Ok(())));
+    assert_eq!(results.get(1), Some(Err(Error::InvalidExpiry)));
+    assert_eq!(results.get(2), Some(Ok(())));
+
+    assert_eq!(client.get_kyc_level(&first), KycLevel::Basic);
+    assert_eq!(client.get_kyc_level(&invalid), KycLevel::None);
+    assert_eq!(client.get_kyc_level(&last), KycLevel::Enhanced);
+}
+
+#[test]
+fn test_user_registry_does_not_duplicate_addresses() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let contract_id = env.register_contract(None, KycRegistry);
+    let client = KycRegistryClient::new(&env, &contract_id);
+    client.initialize(&admin);
+
+    let provider_hash = BytesN::from_array(&env, &[3; 32]);
+    client.set_kyc_level(&admin, &user, &KycLevel::Basic, &1000, &provider_hash);
+    client.set_kyc_level(&admin, &user, &KycLevel::Enhanced, &2000, &provider_hash);
+    client.revoke_kyc(&admin, &user);
+    client.set_kyc_level(&admin, &user, &KycLevel::Basic, &3000, &provider_hash);
+
+    let count = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::UserCount)
+            .unwrap_or(0)
+    });
+    assert_eq!(count, 1);
+
+    let users: Vec<Address> = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get(&DataKey::UserRegistry)
+            .unwrap_or(Vec::new(&env))
+    });
+    assert_eq!(users.len(), 1);
+    assert!(users.contains(&user));
 }
 

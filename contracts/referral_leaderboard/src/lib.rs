@@ -9,13 +9,28 @@ pub struct LeaderboardUpdatedEventData {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisqualificationRecord {
+    pub referrer: Address,
+    pub reason_hash: BytesN<32>,
+    pub disqualified_at: u64,
+}
+
+use soroban_sdk::BytesN;
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     /// Contract-isolated storage namespace root (#826).
     NamespaceRoot,
     ReferralContract,
     Leaderboard,
+    Admin,
+    DisqualifiedReferrers,
 }
+
+/// Maximum number of entries retained in the leaderboard (#1358).
+const MAX_LEADERBOARD_ENTRIES: u32 = 100;
 
 #[contract]
 pub struct ReferralLeaderboardContract;
@@ -29,6 +44,12 @@ impl ReferralLeaderboardContract {
         env.storage()
             .persistent()
             .set(&DataKey::ReferralContract, &referral_contract);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Admin, &referral_contract);
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisqualifiedReferrers, &Vec::new(&env));
     }
 
     pub fn record_referral(env: Env, referrer: Address, referral_count: u32) {
@@ -48,32 +69,61 @@ impl ReferralLeaderboardContract {
             .get(&DataKey::Leaderboard)
             .unwrap_or(Vec::new(&env));
 
-        // Remove existing entry for referrer if present
-        leaderboard = leaderboard
-            .iter()
-            .filter(|(addr, _)| addr != &referrer)
-            .map(|(addr, count)| (addr, count))
-            .collect::<Vec<_>>(&env);
+        // Remove existing entry for referrer if present (manual filter/map)
+        let mut deduplicated = Vec::new(&env);
+        for i in 0..leaderboard.len() {
+            let entry = leaderboard.get(i).unwrap();
+            if entry.0 != referrer {
+                deduplicated.push_back(entry);
+            }
+        }
+        leaderboard = deduplicated;
 
         // Add or update with new count
         leaderboard.push_back((referrer.clone(), referral_count));
 
-        // Sort by count descending, take top 50
-        leaderboard.sort_by(|a, b| b.1.cmp(&a.1));
-        if leaderboard.len() > 50 {
-            leaderboard = leaderboard.slice(0..50);
+        // Manual insertion sort by count descending (selection sort)
+        for i in 0..leaderboard.len() {
+            let mut max_idx = i;
+            for j in (i + 1)..leaderboard.len() {
+                let current_max = leaderboard.get(max_idx).unwrap();
+                let current_j = leaderboard.get(j).unwrap();
+                if current_j.1 > current_max.1 {
+                    max_idx = j;
+                }
+            }
+            if max_idx != i {
+                let temp = leaderboard.get(max_idx).unwrap();
+                leaderboard.set(max_idx, leaderboard.get(i).unwrap());
+                leaderboard.set(i, temp);
+            }
         }
+
+        // Cap at MAX_LEADERBOARD_ENTRIES elements (manual slice equivalent).
+        // Since the board is sorted descending, truncation evicts the
+        // lowest-ranked entries.
+        let mut capped = Vec::new(&env);
+        for i in 0..leaderboard.len() {
+            if i >= MAX_LEADERBOARD_ENTRIES {
+                break;
+            }
+            capped.push_back(leaderboard.get(i).unwrap());
+        }
+        leaderboard = capped;
 
         env.storage()
             .persistent()
             .set(&DataKey::Leaderboard, &leaderboard);
 
-        // Emit event with top 3
-        let top_three = leaderboard
-            .iter()
-            .take(3)
-            .map(|(addr, _)| addr.clone())
-            .collect::<Vec<_>>(&env);
+        // Emit event with top 3 (manual take equivalent)
+        let mut top_three = Vec::new(&env);
+        for i in 0..leaderboard.len() {
+            if i >= 3 {
+                break;
+            }
+            let (addr, _) = leaderboard.get(i).unwrap();
+            top_three.push_back(addr);
+        }
 
         env.events().publish(
             (Symbol::new(&env, "Leaderboard"), Symbol::new(&env, "Updated")),
@@ -99,12 +149,93 @@ impl ReferralLeaderboardContract {
     }
 
     pub fn get_multiplier(env: Env, referrer: Address) -> u32 {
+        if Self::is_disqualified(&env, &referrer) {
+            return 10000; // 1x for disqualified referrers
+        }
         match Self::get_rank(env, referrer) {
             Some(rank) if rank <= 3 => 20000, // 2x
             Some(rank) if rank <= 10 => 15000, // 1.5x
             Some(rank) if rank <= 50 => 12500, // 1.25x
             _ => 10000, // 1x
         }
+    }
+
+    /// Check if a referrer is disqualified.
+    fn is_disqualified(env: &Env, referrer: &Address) -> bool {
+        let disqualified: Vec<DisqualificationRecord> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisqualifiedReferrers)
+            .unwrap_or(Vec::new(env));
+
+        for record in disqualified.iter() {
+            if record.referrer == *referrer {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove a referrer from the leaderboard and freeze their pending rewards.
+    /// Admin only (called by referral contract).
+    pub fn disqualify_referrer(env: Env, referrer: Address, reason_hash: BytesN<32>) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+
+        if env.invoker() != admin {
+            panic!("Unauthorized");
+        }
+
+        // Remove from leaderboard
+        let mut leaderboard: Vec<(Address, u32)> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Leaderboard)
+            .unwrap_or(Vec::new(&env));
+
+        let mut updated_board = Vec::new(&env);
+        for i in 0..leaderboard.len() {
+            let entry = leaderboard.get(i).unwrap();
+            if entry.0 != referrer {
+                updated_board.push_back(entry);
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Leaderboard, &updated_board);
+
+        // Add to disqualified list
+        let mut disqualified: Vec<DisqualificationRecord> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisqualifiedReferrers)
+            .unwrap_or(Vec::new(&env));
+
+        let record = DisqualificationRecord {
+            referrer: referrer.clone(),
+            reason_hash,
+            disqualified_at: env.ledger().timestamp(),
+        };
+        disqualified.push_back(record);
+        env.storage()
+            .persistent()
+            .set(&DataKey::DisqualifiedReferrers, &disqualified);
+
+        env.events().publish(
+            (Symbol::new(&env, "Leaderboard"), Symbol::new(&env, "ReferrerDisqualified")),
+            (referrer, reason_hash),
+        );
+    }
+
+    /// Get the list of disqualified referrers.
+    pub fn get_disqualified_referrers(env: Env) -> Vec<DisqualificationRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisqualifiedReferrers)
+            .unwrap_or(Vec::new(&env))
     }
 }
 
@@ -176,30 +307,54 @@ mod test {
         let f = TestFixture::setup();
         f.env.mock_auths(&[f.referral_contract.clone()]);
 
-        // Add 50 entries
+        // Add 100 entries
         let mut referrers = Vec::new(&f.env);
-        for i in 0..50 {
+        for i in 0..100 {
             let addr = Address::generate(&f.env);
             referrers.push_back(addr.clone());
-            f.client().record_referral(&addr, &(50 - i));
+            f.client().record_referral(&addr, &(100 - i));
         }
 
-        // The board should be sorted descending: counts 50,49,...,1
+        // The board should be sorted descending: counts 100,99,...,1
         let board = f.client().get_leaderboard();
-        assert_eq!(board.len(), 50);
-        for i in 0..50 {
-            assert_eq!(board.get(i as u32).unwrap().1, 50 - i);
+        assert_eq!(board.len(), 100);
+        for i in 0..100 {
+            assert_eq!(board.get(i as u32).unwrap().1, 100 - i);
         }
 
-        // Add a new one with count 51, should displace the last (count 1)
+        // Add a new one with count 101, should displace the last (count 1)
         let new_referrer = Address::generate(&f.env);
-        f.client().record_referral(&new_referrer, &51);
+        f.client().record_referral(&new_referrer, &101);
 
         let board2 = f.client().get_leaderboard();
-        assert_eq!(board2.len(), 50);
-        assert_eq!(board2.get(0).unwrap(), (new_referrer.clone(), 51));
+        assert_eq!(board2.len(), 100);
+        assert_eq!(board2.get(0).unwrap(), (new_referrer.clone(), 101));
         // The last should now be count 2 (since 1 was displaced)
-        assert_eq!(board2.get(49).unwrap().1, 2);
+        assert_eq!(board2.get(99).unwrap().1, 2);
+    }
+
+    #[test]
+    fn test_leaderboard_capped_at_100() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        for i in 0..150 {
+            let addr = Address::generate(&f.env);
+            f.client().record_referral(&addr, &(i + 1));
+            let board = f.client().get_leaderboard();
+            assert!(
+                board.len() <= MAX_LEADERBOARD_ENTRIES,
+                "leaderboard exceeded cap at insert {}: len {}",
+                i,
+                board.len()
+            );
+        }
+
+        let board = f.client().get_leaderboard();
+        assert_eq!(board.len(), MAX_LEADERBOARD_ENTRIES);
+        // Highest counts are retained: 150 down to 51.
+        assert_eq!(board.get(0).unwrap().1, 150);
+        assert_eq!(board.get(99).unwrap().1, 51);
     }
 
     #[test]
@@ -275,5 +430,73 @@ mod test {
             .expect("payload should decode");
         assert_eq!(payload.top_three.len(), 1);
         assert_eq!(payload.top_three.get(0).unwrap(), referrer);
+    }
+
+    #[test]
+    fn test_disqualify_referrer_removes_from_leaderboard() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        let referrer = Address::generate(&f.env);
+        let other = Address::generate(&f.env);
+
+        f.client().record_referral(&referrer, &10);
+        f.client().record_referral(&other, &5);
+
+        let board = f.client().get_leaderboard();
+        assert_eq!(board.len(), 2);
+        assert_eq!(board.get(0).unwrap().0, referrer);
+
+        // Disqualify the top referrer
+        let reason = soroban_sdk::BytesN::from_array(&f.env, &[1u8; 32]);
+        f.client().disqualify_referrer(&referrer, &reason);
+
+        let board2 = f.client().get_leaderboard();
+        assert_eq!(board2.len(), 1);
+        assert_eq!(board2.get(0).unwrap().0, other);
+
+        let disqualified = f.client().get_disqualified_referrers();
+        assert_eq!(disqualified.len(), 1);
+        assert_eq!(disqualified.get(0).unwrap().referrer, referrer);
+    }
+
+    #[test]
+    fn test_disqualified_referrer_gets_base_multiplier() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        let referrer = Address::generate(&f.env);
+
+        f.client().record_referral(&referrer, &10);
+        assert_eq!(f.client().get_multiplier(&referrer), 20000);
+
+        let reason = soroban_sdk::BytesN::from_array(&f.env, &[1u8; 32]);
+        f.client().disqualify_referrer(&referrer, &reason);
+
+        assert_eq!(f.client().get_multiplier(&referrer), 10000);
+    }
+
+    #[test]
+    fn test_disqualify_emits_event() {
+        let f = TestFixture::setup();
+        f.env.mock_auths(&[f.referral_contract.clone()]);
+
+        let referrer = Address::generate(&f.env);
+        f.client().record_referral(&referrer, &1);
+
+        let reason = soroban_sdk::BytesN::from_array(&f.env, &[2u8; 32]);
+        f.client().disqualify_referrer(&referrer, &reason);
+
+        let events = f.env.events().all();
+        let last_event = events.last().unwrap();
+        assert_eq!(last_event.0, f.leaderboard_id.clone());
+        assert_eq!(
+            last_event.1,
+            (
+                Symbol::new(&f.env, "Leaderboard"),
+                Symbol::new(&f.env, "ReferrerDisqualified")
+            )
+                .into_val(&f.env)
+        );
     }
 }

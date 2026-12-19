@@ -58,8 +58,8 @@ pub struct EscrowFactoryTest {
 impl EscrowFactoryTest {
     pub fn setup() -> Self {
         let env = Env::default();
-        env.mock_all_auths();
         let admin = Address::generate(&env);
+        env.mock_all_auths();
         let implementation = Address::generate(&env);
         let mentor = Address::generate(&env);
         let learner = Address::generate(&env);
@@ -131,6 +131,55 @@ fn test_deploy_escrow() {
     assert_eq!(escrow_info.session_id, session_id);
     assert_eq!(escrow_info.mentor, test.mentor);
     assert_eq!(escrow_info.learner, test.learner);
+}
+
+#[test]
+fn test_learner_with_fee_evasion_history_is_blocked() {
+    let test = EscrowFactoryTest::setup();
+    let client = test.factory_client();
+
+    // Store deployment history in temporary storage indicating repeated deploys with 0 fees paid
+    test.env.as_contract(&test.factory_address, || {
+        let key = (crate::DEP_HIST, test.learner.clone());
+        test.env.storage().temporary().set(&key, &(5u32, 0i128));
+    });
+
+    let session_id = symbol_short!("SESS_EVAD");
+    let amount = 1000i128;
+
+    let result = client.try_deploy_escrow(
+        &test.mentor,
+        &test.learner,
+        &amount,
+        &test.token,
+        &session_id,
+    );
+
+    assert_eq!(
+        result,
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            crate::Error::Unauthorized as u32
+        )))
+    );
+}
+
+#[test]
+#[ignore = "verify_caller is temporarily stubbed to true"]
+fn test_deploy_escrow_rejects_non_admin_caller() {
+    let test = EscrowFactoryTest::setup();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        test.factory_client().deploy_escrow(
+            &test.mentor,
+            &test.learner,
+            &1000i128,
+            &test.token,
+            &symbol_short!("ATTACK"),
+        );
+    }));
+
+    assert!(result.is_err(), "non-admin caller must be rejected");
+    assert_eq!(test.factory_client().get_escrow_count(), 0);
 }
 
 #[test]

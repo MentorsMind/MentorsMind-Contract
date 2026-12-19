@@ -16,7 +16,7 @@
 /// `get_all_params` returns the full `(Symbol, i128)` snapshot for
 /// off-chain dashboards.
 
-use soroban_sdk::{contracttype, symbol_short, Address, Env, Symbol, Vec};
+use soroban_sdk::{contracttype, symbol_short, Address, Env, IntoVal, Symbol, Val, Vec};
 
 // ---------------------------------------------------------------------------
 // Storage keys for the protocol_params namespace
@@ -51,7 +51,7 @@ pub fn key_min_bond() -> Symbol { symbol_short!("MIN_BOND") }
 
 /// Minimum credit score required to borrow from the lending pool.
 /// Default: 600.
-pub fn key_min_credit_score() -> Symbol { symbol_short!("MIN_CREDIT") }
+pub fn key_min_credit_score() -> Symbol { symbol_short!("MIN_SCORE") }
 
 /// Lending pool interest rate in basis points.
 /// Default: 200 (= 2%).
@@ -172,14 +172,12 @@ pub fn set_param(env: &Env, caller: &Address, key: &Symbol, value: i128) {
 
     // Cross-contract call: rbac.has_role(GOVERNANCE_ADMIN, caller).
     // Returns bool; panics on any error so the tx is rejected cleanly.
+    let role: Val = governance_admin_role(env).into_val(env);
+    let caller_val: Val = caller.clone().into_val(env);
     let has_role: bool = env.invoke_contract(
         &rbac,
         &Symbol::new(env, "has_role"),
-        soroban_sdk::vec![
-            env,
-            governance_admin_role(env).into(),
-            caller.clone().into(),
-        ],
+        soroban_sdk::vec![env, role, caller_val],
     );
     if !has_role {
         panic!("unauthorized: caller does not hold GOVERNANCE_ADMIN role");
@@ -213,6 +211,7 @@ pub fn set_param(env: &Env, caller: &Address, key: &Symbol, value: i128) {
 ///
 /// Returns the governance-stored value for each key that has one, and the
 /// compile-time default for keys that governance has not yet updated.
+#[deprecated(note = "use get_params_paginated for bounded responses")]
 pub fn get_all_params(env: &Env) -> Vec<(Symbol, i128)> {
     let keys: Vec<Symbol> = env
         .storage()
@@ -262,5 +261,26 @@ pub fn get_all_params(env: &Env) -> Vec<(Symbol, i128)> {
         }
     }
 
+    out
+}
+
+/// Return a paginated slice of protocol parameters for off-chain monitoring.
+///
+/// Includes canonical defaults and any governance-registered extra keys.
+/// `page` is 0-indexed; `page_size` is clamped to `MAX_PAGE_SIZE`.
+pub fn get_params_paginated(env: &Env, page: u32, page_size: u32) -> Vec<(Symbol, i128)> {
+    let all = get_all_params(env);
+    let total = all.len();
+    let start = page.saturating_mul(page_size);
+    let (_, end) = crate::pagination::Pagination::bounds(total, start, page_size);
+
+    let mut out: Vec<(Symbol, i128)> = Vec::new(env);
+    let mut i = start;
+    while i < end {
+        if let Some(item) = all.get(i) {
+            out.push_back(item);
+        }
+        i += 1;
+    }
     out
 }

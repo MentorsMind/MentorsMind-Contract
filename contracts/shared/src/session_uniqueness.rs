@@ -2,8 +2,14 @@
 //!
 //! Protects against attackers replaying recorded session data to fake session completion,
 //! manipulating session content, or bypassing verification systems.
+//!
+//! Content hashes are compared with [`verify_content_checksum`]; use it rather
+//! than adding another hash-equality helper. The similarly named
+//! `content_authentication.rs` (watermarks and ownership proofs) defines no
+//! function of the same name, and it is not declared in `lib.rs`, so it is not
+//! part of the compiled crate.
 
-use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contracttype, BytesN, Symbol};
 
 /// Maximum allowable time drift (seconds) for real-time session verification
 pub const MAX_SESSION_TIME_DRIFT_SECS: u64 = 300; // 5 minutes

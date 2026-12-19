@@ -23,6 +23,10 @@ pub const EMERGENCY_CIRCUIT_WINDOW_SECS: u64 = 24 * 60 * 60;
 /// inside one circuit-breaker window (1_000 bps = 10%).
 pub const EMERGENCY_RELEASE_CAP_BPS: i128 = 1_000;
 
+/// Extra lockout after the full cap is consumed: releases stay blocked for two
+/// circuit-breaker windows from the release that reached the cap.
+pub const EMERGENCY_FULL_CAP_COOLDOWN_SECS: u64 = 2 * EMERGENCY_CIRCUIT_WINDOW_SECS;
+
 /// Basis-points denominator.
 pub const EMERGENCY_BPS_DENOM: i128 = 10_000;
 
@@ -31,6 +35,9 @@ pub const EMERGENCY_MSIG_THRESHOLD: u32 = 4;
 
 /// Total emergency signer slots.
 pub const EMERGENCY_MSIG_SIGNERS: u32 = 7;
+
+/// Valid emergency scopes that can be granted to emergency admins.
+pub const VALID_EMERGENCY_SCOPES: &[&str] = &["emergency_release", "emergency_pause"];
 
 // ---------------------------------------------------------------------------
 // Types
@@ -127,6 +134,10 @@ pub struct EmergencyCircuitBreaker {
     pub window_start: u64,
     /// Cumulative amount released via emergency paths in this window.
     pub released_in_window: i128,
+    /// Releases are blocked until `now` passes this timestamp. Set to
+    /// `now + EMERGENCY_FULL_CAP_COOLDOWN_SECS` when the full cap is consumed;
+    /// 0 when no cooldown is active.
+    pub full_cap_expiry: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +254,11 @@ impl MultisigValidation {
         pool_total: i128,
         additional: i128,
     ) -> Result<EmergencyCircuitBreaker, ()> {
+        // A fully consumed cap blocks every release until the cooldown ends.
+        if state.full_cap_expiry != 0 && now <= state.full_cap_expiry {
+            return Err(());
+        }
+
         let mut window_start = state.window_start;
         let mut released = state.released_in_window;
 
@@ -257,9 +273,16 @@ impl MultisigValidation {
             return Err(());
         }
 
+        let full_cap_expiry = if max > 0 && new_total >= max {
+            now.saturating_add(EMERGENCY_FULL_CAP_COOLDOWN_SECS)
+        } else {
+            0
+        };
+
         Ok(EmergencyCircuitBreaker {
             window_start,
             released_in_window: new_total,
+            full_cap_expiry,
         })
     }
 
@@ -278,6 +301,18 @@ impl MultisigValidation {
         payload.append(&amount.to_xdr(env));
         payload.append(&reason_hash.clone().to_xdr(env));
         env.crypto().sha256(&payload).into()
+    }
+
+    /// Validates that a scope is in the allowed list of emergency scopes.
+    pub fn is_valid_emergency_scope(scope: &Symbol) -> bool {
+        let scope_str = scope.to_string();
+        VALID_EMERGENCY_SCOPES.iter().any(|&s| s == scope_str)
+    }
+
+    /// Checks that a hash is non-zero (not the default all-zeros BytesN).
+    pub fn is_non_zero_hash(hash: &BytesN<32>) -> bool {
+        let zero = [0u8; 32];
+        hash.as_ref() != &zero
     }
 }
 
@@ -311,6 +346,33 @@ mod tests {
             six.push_back(signers.get(i).unwrap());
         }
         assert!(!MultisigValidation::is_valid_emergency_config(&six, 4));
+    }
+
+    #[test]
+    fn emergency_multisig_rejects_six_signers() {
+        let env = Env::default();
+        let seven = seven_signers(&env);
+        let mut six = Vec::new(&env);
+        for i in 0..6 {
+            six.push_back(seven.get(i).unwrap());
+        }
+        assert_eq!(six.len(), EMERGENCY_MSIG_SIGNERS - 1);
+        assert!(!MultisigValidation::is_valid_emergency_config(&six, EMERGENCY_MSIG_THRESHOLD));
+    }
+
+    #[test]
+    fn emergency_multisig_rejects_threshold_below_four() {
+        let env = Env::default();
+        let signers = seven_signers(&env);
+        assert!(!MultisigValidation::is_valid_emergency_config(&signers, EMERGENCY_MSIG_THRESHOLD - 1));
+    }
+
+    #[test]
+    fn emergency_multisig_accepts_exact_four_of_seven() {
+        let env = Env::default();
+        let signers = seven_signers(&env);
+        assert_eq!(signers.len(), EMERGENCY_MSIG_SIGNERS);
+        assert!(MultisigValidation::is_valid_emergency_config(&signers, EMERGENCY_MSIG_THRESHOLD));
     }
 
     #[test]
@@ -365,6 +427,7 @@ mod tests {
         let state = EmergencyCircuitBreaker {
             window_start: 0,
             released_in_window: 0,
+            full_cap_expiry: 0,
         };
         let pool = 1_000_000i128;
         // 10% = 100_000
@@ -379,6 +442,7 @@ mod tests {
         let state = EmergencyCircuitBreaker {
             window_start: 0,
             released_in_window: 100_000,
+            full_cap_expiry: 0,
         };
         let pool = 1_000_000i128;
         let reset = MultisigValidation::check_circuit_breaker(
@@ -406,5 +470,30 @@ mod tests {
             &role,
             1_000 + EMERGENCY_ADMIN_TTL_SECS
         ));
+    }
+
+    #[test]
+    fn valid_scopes_accepted() {
+        let env = Env::default();
+        assert!(MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "emergency_release")));
+        assert!(MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "emergency_pause")));
+    }
+
+    #[test]
+    fn invalid_scopes_rejected() {
+        let env = Env::default();
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "all_ops")));
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "admin_control")));
+        assert!(!MultisigValidation::is_valid_emergency_scope(&Symbol::new(&env, "unknown")));
+    }
+
+    #[test]
+    fn non_zero_hash_validation() {
+        let env = Env::default();
+        let zero_hash: BytesN<32> = BytesN::from_array(&env, &[0u8; 32]);
+        let non_zero: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
+
+        assert!(!MultisigValidation::is_non_zero_hash(&zero_hash));
+        assert!(MultisigValidation::is_non_zero_hash(&non_zero));
     }
 }

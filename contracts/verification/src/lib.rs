@@ -13,11 +13,33 @@ use shared::{
     trigger_rollback, execute_with_recovery, RecoveryState, RollbackProtector,
 };
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol, Vec,
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    Symbol, Vec,
 };
+use shared::metadata_validation::{audit_information_accuracy, InformationAuditRecord};
+
 
 /// Default grace period: 7 days in seconds
 const DEFAULT_GRACE_PERIOD_SECS: u64 = 7 * 24 * 60 * 60;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    IdentityMismatch = 1,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetadataManipulationAlert {
+    #[topic]
+    pub category: Symbol,
+    #[topic]
+    pub mentor: Address,
+    pub disinformation_score: u32,
+    pub timestamp: u64,
+}
+
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,12 +49,6 @@ pub enum DataKey {
     Admin,
     Verification(Address),
     Tier(Address),
-    IPRecord(Symbol),           // IP records by IP ID
-    ContentOwnership(Symbol),   // Content ownership by content ID
-    IPUsage(Symbol, Address),   // IP usage by IP ID and user
-    InfringementCase(Symbol),   // Infringement cases by case ID
-    TakedownRequest(Symbol),    // Takedown requests by request ID
-    RecoveryAction(Symbol),     // Recovery actions by action ID
     GracePeriod,
     CertificationAuthority(Address),
     RevokedCredential(BytesN<32>),
@@ -48,7 +64,9 @@ pub enum DataKey {
     AccountMonitoringLog(Address),
     CrossPlatformCreds(Address, Symbol),
     BridgedIdentity(Address, Symbol),
+    InformationAuditRecord(Address),
 }
+
 
 /// Maximum rolling outcome scores retained per (mentor, specialization) for
 /// fraud/expertise scoring.
@@ -72,36 +90,6 @@ pub struct VerificationStatus {
     pub is_grace: bool,
     pub expires_at: u64,
     pub grace_expires_at: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct TakedownRequest {
-    pub request_id: Symbol,
-    pub content_id: Symbol,
-    pub ip_id: Symbol,
-    pub requester: Address,
-    pub target_platform: Symbol,
-    pub reason: Symbol,
-    pub evidence_hash: BytesN<32>,
-    pub requested_at: u64,
-    pub status: Symbol, // "pending", "processing", "completed", "rejected"
-    pub processed_by: Option<Address>,
-    pub processed_at: Option<u64>,
-}
-
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct RecoveryAction {
-    pub action_id: Symbol,
-    pub ip_id: Symbol,
-    pub recovery_type: Symbol, // "takedown", "dmca", "legal", "platform_report"
-    pub target: Address,
-    pub initiated_by: Address,
-    pub initiated_at: u64,
-    pub completed_at: Option<u64>,
-    pub status: Symbol, // "initiated", "in_progress", "completed", "failed"
-    pub outcome: Option<Symbol>,
 }
 
 #[contracttype]
@@ -133,6 +121,19 @@ pub struct CertificationAuthorityRecord {
     pub registered_at: u64,
     pub reputation_bps: u32,
     pub active: bool,
+}
+
+#[contractclient(name = "VerificationContractClient")]
+pub trait VerificationTrait {
+    fn is_verified(env: Env, mentor: Address) -> bool;
+    fn get_verification_status(env: Env, mentor: Address) -> VerificationStatus;
+    fn submit_verification(
+        env: Env,
+        user: Address,
+        platform: Symbol,
+        credential_hash: BytesN<32>,
+        identity: CrossPlatformIdentity,
+    ) -> Result<(), Error>;
 }
 
 #[contract]
@@ -344,9 +345,9 @@ impl VerificationContract {
 
     /// Get detailed verification status including grace period info.
     pub fn get_verification_status(env: Env, mentor: Address) -> VerificationStatus {
-        let key = DataKey::Verification(mentor);
+        let key = DataKey::Verification(mentor.clone());
         let rec: Option<VerificationRecord> = env.storage().persistent().get(&key);
-        match rec {
+        let status = match &rec {
             None => VerificationStatus {
                 is_verified: false,
                 is_grace: false,
@@ -365,8 +366,46 @@ impl VerificationContract {
                     grace_expires_at: grace_expires,
                 }
             }
+        };
+
+        // Audit information accuracy on credential read (#1119)
+        let (total_claims, verified_claims, disinfo_flags) = match &rec {
+            Some(r) => {
+                let now = env.ledger().timestamp();
+                let grace_expires = r.expiry.checked_add(r.grace_period_secs).unwrap_or(u64::MAX);
+                if !r.is_active || now > grace_expires {
+                    (1u32, 0u32, 2u32)
+                } else if now > r.expiry {
+                    (1u32, 1u32, 1u32)
+                } else {
+                    (1u32, 1u32, 0u32)
+                }
+            }
+            None => (1u32, 0u32, 2u32),
+        };
+
+        let audit = audit_information_accuracy(total_claims, verified_claims, disinfo_flags);
+        if !audit.accuracy_verified || disinfo_flags > 0 {
+            let audit_key = DataKey::InformationAuditRecord(mentor.clone());
+            env.storage().persistent().set(&audit_key, &audit);
+
+            MetadataManipulationAlert {
+                category: symbol_short!("meta_alt"),
+                mentor: mentor.clone(),
+                disinformation_score: audit.disinformation_score,
+                timestamp: env.ledger().timestamp(),
+            }
+            .publish(&env);
         }
+
+        status
     }
+
+    pub fn get_information_audit_record(env: Env, mentor: Address) -> Option<InformationAuditRecord> {
+        let audit_key = DataKey::InformationAuditRecord(mentor);
+        env.storage().persistent().get(&audit_key)
+    }
+
 
     /// Renew a mentor's verification by setting a new expiry (admin only).
     ///
@@ -711,6 +750,35 @@ impl VerificationContract {
 
     // ── Cross-platform identity validation (#904) ──────────────────────────
 
+    /// Submit a credential for cross-platform identity verification.
+    pub fn submit_verification(
+        env: Env,
+        user: Address,
+        platform: Symbol,
+        credential_hash: BytesN<32>,
+        identity: CrossPlatformIdentity,
+    ) -> Result<(), Error> {
+        user.require_auth();
+        let identity_matches = identity.user == user
+            && identity.platform_id == platform
+            && identity.verified
+            && is_identity_match(identity.correlation_score)
+            && Self::authenticate_credentials(env.clone(), user.clone(), credential_hash);
+        if !identity_matches {
+            return Err(Error::IdentityMismatch);
+        }
+
+        env.storage().persistent().set(
+            &DataKey::CrossPlatformVerification(user.clone(), platform.clone()),
+            &identity,
+        );
+        env.storage().persistent().set(
+            &DataKey::BridgedIdentity(user, platform),
+            &identity.platform_id,
+        );
+        Ok(())
+    }
+
     /// Validate a mentor's identity across platforms by checking verification
     /// status and cross-platform correlation.
     pub fn validate_cross_platform_identity(
@@ -801,13 +869,23 @@ impl VerificationContract {
     ) -> bool {
         user.require_auth();
         let consistency = shared::check_identity_consistency(&user, &external_id, 8500);
-        if consistency.is_consistent {
+        let identity = CrossPlatformIdentity {
+            user: user.clone(),
+            platform_id: platform.clone(),
+            correlation_score: consistency.confidence_bps,
+            verified: consistency.is_consistent && is_identity_match(consistency.confidence_bps),
+        };
+        if identity.verified {
+            env.storage().persistent().set(
+                &DataKey::CrossPlatformVerification(user.clone(), platform.clone()),
+                &identity,
+            );
             env.storage().persistent().set(
                 &DataKey::BridgedIdentity(user, platform),
                 &external_id,
             );
         }
-        consistency.is_consistent
+        identity.verified
     }
 }
 
@@ -1150,6 +1228,30 @@ mod test {
     }
 
     #[test]
+    fn test_submit_verification_rejects_mismatched_identity() {
+        let f = TestFixture::setup();
+        let platform = Symbol::new(&f.env, "GITHUB");
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[7u8; 32]);
+        f.client().verify_mentor(&f.mentor, &credential_hash, &5000u64);
+
+        let identity = CrossPlatformIdentity {
+            user: f.mentor.clone(),
+            platform_id: platform.clone(),
+            correlation_score: 6_999,
+            verified: false,
+        };
+        let result = VerificationContract::submit_verification(
+            f.env.clone(),
+            f.mentor.clone(),
+            platform,
+            credential_hash,
+            identity,
+        );
+
+        assert_eq!(result, Err(Error::IdentityMismatch));
+    }
+
+    #[test]
     fn test_monitor_accounts_empty_log() {
         let f = TestFixture::setup();
         let client = f.client();
@@ -1171,6 +1273,117 @@ mod test {
         assert!(client.verify_cross_platform_creds(&f.mentor, &platform, &hash));
         assert!(client.validate_external_reputation(&f.mentor, &platform, &1000u32));
         assert!(client.bridge_identity(&f.mentor, &platform, &ext_id));
+    }
+
+
+    #[test]
+    fn test_grace_period_boundary_before_expiry() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[3u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // At expiry - 1s (timestamp 999), should still be verified (not in grace)
+        f.env.ledger().set_timestamp(999);
+        let status = client.get_verification_status(&f.mentor);
+        assert!(status.is_verified);
+        assert!(!status.is_grace);
+    }
+
+    #[test]
+    fn test_grace_period_boundary_at_exact_expiry() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[4u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // At exact expiry (timestamp 1000), should still be verified (grace started)
+        f.env.ledger().set_timestamp(1000);
+        let status = client.get_verification_status(&f.mentor);
+        assert!(status.is_verified);
+        assert!(status.is_grace); // Now in grace period
+    }
+
+    #[test]
+    fn test_grace_period_boundary_within_grace() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[5u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // Within grace period: expiry + grace_period_secs - 1s
+        let grace_expires = expiry + DEFAULT_GRACE_PERIOD_SECS;
+        let test_time = grace_expires - 1;
+        f.env.ledger().set_timestamp(test_time);
+        
+        let status = client.get_verification_status(&f.mentor);
+        assert!(status.is_verified);
+        assert!(status.is_grace); // Still in grace
+    }
+
+    #[test]
+    fn test_grace_period_boundary_after_grace_expires() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[6u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // After grace period expires: expiry + grace_period_secs
+        let grace_expires = expiry + DEFAULT_GRACE_PERIOD_SECS;
+        f.env.ledger().set_timestamp(grace_expires);
+        
+        let status = client.get_verification_status(&f.mentor);
+        assert!(!status.is_verified); // No longer verified
+        assert!(!status.is_grace);
+    }
+
+    #[test]
+    fn test_get_verification_status_creates_audit_record_for_manipulated_credential() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[7u8; 32]);
+        
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+
+        // Advance time past grace period so credential becomes expired/manipulated
+        let grace_expires = expiry + DEFAULT_GRACE_PERIOD_SECS;
+        f.env.ledger().set_timestamp(grace_expires + 100);
+
+        let status = client.get_verification_status(&f.mentor);
+        assert!(!status.is_verified);
+
+        let audit = client.get_information_audit_record(&f.mentor);
+        assert!(audit.is_some());
+        let record = audit.unwrap();
+        assert!(record.audited);
+        assert!(!record.accuracy_verified);
+    }
+
+    #[test]
+    fn test_verification_contract_client_trait() {
+        let f = TestFixture::setup();
+        let client = VerificationContractClient::new(&f.env, &f.contract);
+        assert!(!client.is_verified(&f.mentor));
+        let status = client.get_verification_status(&f.mentor);
+        assert!(!status.is_verified);
     }
 }
 

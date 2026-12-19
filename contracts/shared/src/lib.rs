@@ -1,7 +1,5 @@
 #![no_std]
 
-pub mod pagination;
-pub mod pause_guard;
 pub mod privacy;
 use soroban_sdk::contracterror;
 
@@ -10,8 +8,10 @@ use soroban_sdk::contracterror;
 /// Centralizing these definitions keeps authorization and state-transition
 /// behavior aligned across contracts that make the same safety assumptions.
 pub mod account_security;
+pub mod network_authentication;
 pub mod admin;
 pub mod cross_contract_auth;
+pub use cross_contract_auth::CrossContractAuth;
 pub mod disaster_recovery;
 pub mod emergency;
 pub mod emergency_rollback;
@@ -27,6 +27,7 @@ pub mod key_management;
 pub mod learner_protection;
 pub mod outcome_authenticity;
 pub mod pagination;
+pub mod params;
 pub mod pause_guard;
 pub mod reentrancy_guard;
 pub mod safe_math;
@@ -75,81 +76,114 @@ pub mod transaction_guard;
 pub mod validator_accountability;
 pub mod cross_chain_sync;
 pub mod vrf;
+pub mod zk_audit;
 pub mod bft_consensus;
 pub mod payment_integrity;
 pub mod threat_intelligence;
 pub mod tokenomics_protection;
+pub mod market_control_protection;
 
 // Content protection modules 
 pub mod content_protection;
 pub mod ip_verification; 
 pub mod usage_rights_management;
 
-pub use pagination::{Pagination, MAX_PAGE_SIZE};
+pub use pagination::{BoundedIteration, BudgetExceeded, OperationBudget, Pagination, MAX_PAGE_SIZE};
 pub use pause_guard::{
-    is_paused, pause, pause_guardian, pause_state, require_not_paused, require_pause_guardian,
-    set_pause_guardian, set_paused, unpause, PauseState,
+    is_paused, is_paused_local, pause, pause_guard_is_paused, pause_guardian, pause_state,
+    require_not_paused, require_not_paused_local, require_not_paused_locally,
+    require_pause_guardian, set_pause_guardian, set_paused, unpause, PauseState,
 };
-pub use privacy::{
-    contain_data_breach, detect_cross_session_leak, leak_log, record_session_owner, session_owner,
-    CrossSessionLeakResult, LeakLogEntry,
-};
-pub use state_machine::StateMachine;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy::{
+        contain_data_breach, detect_cross_session_leak, leak_log, record_session_owner,
+        session_owner, CrossSessionLeakResult, LeakLogEntry,
+    };
     use soroban_sdk::testutils::Address as _;
     use soroban_sdk::{Address, Env};
+
+    #[soroban_sdk::contract]
+    struct DummyContract;
+    #[soroban_sdk::contractimpl]
+    impl DummyContract {}
+
+    fn test_env() -> (Env, Address) {
+        let env = Env::default();
+        let id = env.register_contract(None, DummyContract);
+        (env, id)
+    }
 
     // ── pause_guard ──────────────────────────────────────────────────────────
 
     #[test]
     fn pause_state_defaults_to_active() {
-        let env = Env::default();
-        assert_eq!(pause_state(&env), PauseState::Active);
-        assert!(!is_paused(&env));
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            assert_eq!(pause_state(&env), PauseState::Active);
+            assert!(!pause_guard_is_paused(&env));
+            assert!(!is_paused_local(&env));
+        });
     }
 
     #[test]
     fn pause_and_unpause_toggle_the_flag() {
-        let env = Env::default();
+        let (env, id) = test_env();
         env.mock_all_auths();
+        env.as_contract(&id, || {
+            let admin = Address::generate(&env);
+            let guardian = Address::generate(&env);
+            set_pause_guardian(&env, &admin, &guardian);
+            assert_eq!(pause_guardian(&env), Some(guardian.clone()));
 
-        let admin = Address::generate(&env);
-        let guardian = Address::generate(&env);
-        set_pause_guardian(&env, &admin, &guardian);
-        assert_eq!(pause_guardian(&env), Some(guardian.clone()));
+            pause(&env);
+            assert!(pause_guard_is_paused(&env));
+            require_pause_guardian(&env);
 
-        pause(&env);
-        assert!(is_paused(&env));
-        require_pause_guardian(&env);
+            unpause(&env);
+            assert!(!pause_guard_is_paused(&env));
+            assert!(!is_paused_local(&env));
+            require_pause_guardian(&env);
 
-        unpause(&env);
-        assert!(!is_paused(&env));
+            unpause(&env);
+            assert!(!is_paused_local(&env));
+        });
     }
 
     #[test]
     fn set_paused_writes_the_flag_without_auth() {
-        let env = Env::default();
-        set_paused(&env, true);
-        assert!(is_paused(&env));
-        set_paused(&env, false);
-        assert!(!is_paused(&env));
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            set_paused(&env, true);
+            assert!(pause_guard_is_paused(&env));
+            set_paused(&env, false);
+            assert!(!pause_guard_is_paused(&env));
+            assert!(!is_paused_local(&env));
+            set_paused(&env, false);
+            assert!(!is_paused_local(&env));
+        });
     }
 
     #[test]
     #[should_panic(expected = "contract paused")]
     fn require_not_paused_panics_while_paused() {
-        let env = Env::default();
-        set_paused(&env, true);
-        require_not_paused(&env);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            set_paused(&env, true);
+            require_not_paused_locally(&env);
+            require_not_paused_local(&env);
+        });
     }
 
     #[test]
     fn require_not_paused_passes_while_active() {
-        let env = Env::default();
-        require_not_paused(&env);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            require_not_paused_locally(&env);
+            require_not_paused_local(&env);
+        });
     }
 
     // ── pagination ───────────────────────────────────────────────────────────
@@ -189,115 +223,130 @@ mod tests {
     }
 
     // ── privacy ──────────────────────────────────────────────────────────────
+    use privacy as p;
 
     #[test]
     fn session_owner_is_recorded_and_read_back() {
-        let env = Env::default();
-        let mentor = Address::generate(&env);
-        let learner = Address::generate(&env);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let mentor = Address::generate(&env);
+            let learner = Address::generate(&env);
 
-        record_session_owner(&env, &learner, &mentor);
-        assert_eq!(session_owner(&env, &learner), Some(mentor));
+            p::record_session_owner(&env, &learner, &mentor);
+            assert_eq!(p::session_owner(&env, &learner), Some(mentor));
+        });
     }
 
     #[test]
     fn owner_read_is_not_a_leak() {
-        let env = Env::default();
-        let mentor = Address::generate(&env);
-        let learner = Address::generate(&env);
-        record_session_owner(&env, &learner, &mentor);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let mentor = Address::generate(&env);
+            let learner = Address::generate(&env);
+            p::record_session_owner(&env, &learner, &mentor);
 
-        let result = detect_cross_session_leak(&env, &mentor, &learner);
-        assert_eq!(result, CrossSessionLeakResult::NoLeak);
-        assert_eq!(result.severity(), 0);
+            let result = p::detect_cross_session_leak(&env, &mentor, &learner);
+            assert_eq!(result, p::CrossSessionLeakResult::NoLeak);
+            assert_eq!(result.severity(), 0);
+        });
     }
 
     #[test]
     fn learner_self_read_is_not_a_leak() {
-        let env = Env::default();
-        let mentor = Address::generate(&env);
-        let learner = Address::generate(&env);
-        record_session_owner(&env, &learner, &mentor);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let mentor = Address::generate(&env);
+            let learner = Address::generate(&env);
+            p::record_session_owner(&env, &learner, &mentor);
 
-        assert_eq!(
-            detect_cross_session_leak(&env, &learner, &learner),
-            CrossSessionLeakResult::NoLeak
-        );
+            assert_eq!(
+                p::detect_cross_session_leak(&env, &learner, &learner),
+                p::CrossSessionLeakResult::NoLeak
+            );
+        });
     }
 
     #[test]
     fn foreign_mentor_read_is_logged_as_a_leak() {
-        let env = Env::default();
-        let owner = Address::generate(&env);
-        let accessor = Address::generate(&env);
-        let learner = Address::generate(&env);
-        record_session_owner(&env, &learner, &owner);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let owner = Address::generate(&env);
+            let accessor = Address::generate(&env);
+            let learner = Address::generate(&env);
+            p::record_session_owner(&env, &learner, &owner);
 
-        let result = detect_cross_session_leak(&env, &accessor, &learner);
-        assert!(result.is_leak());
-        assert_eq!(result.severity(), 1);
-        assert_eq!(
-            result,
-            CrossSessionLeakResult::Leak(owner, accessor.clone(), 0)
-        );
+            let result = p::detect_cross_session_leak(&env, &accessor, &learner);
+            assert!(result.is_leak());
+            assert_eq!(result.severity(), 1);
+            assert_eq!(
+                result,
+                p::CrossSessionLeakResult::Leak(owner, accessor.clone(), 0)
+            );
+        });
     }
 
     #[test]
     fn repeat_foreign_reads_escalate_severity() {
-        let env = Env::default();
-        let owner = Address::generate(&env);
-        let accessor = Address::generate(&env);
-        let learner = Address::generate(&env);
-        record_session_owner(&env, &learner, &owner);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let owner = Address::generate(&env);
+            let accessor = Address::generate(&env);
+            let learner = Address::generate(&env);
+            p::record_session_owner(&env, &learner, &owner);
 
-        assert_eq!(
-            detect_cross_session_leak(&env, &accessor, &learner).severity(),
-            1
-        );
-        assert_eq!(
-            detect_cross_session_leak(&env, &accessor, &learner).severity(),
-            2
-        );
-        assert_eq!(
-            detect_cross_session_leak(&env, &accessor, &learner).severity(),
-            3
-        );
+            assert_eq!(
+                p::detect_cross_session_leak(&env, &accessor, &learner).severity(),
+                1
+            );
+            assert_eq!(
+                p::detect_cross_session_leak(&env, &accessor, &learner).severity(),
+                2
+            );
+            assert_eq!(
+                p::detect_cross_session_leak(&env, &accessor, &learner).severity(),
+                3
+            );
 
-        let log = leak_log(&env);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log.get(0).unwrap().hits, 3);
+            let log = p::leak_log(&env);
+            assert_eq!(log.len(), 1);
+            assert_eq!(log.get(0).unwrap().hits, 3);
+        });
     }
 
     #[test]
     fn contain_data_breach_lists_distinct_offenders() {
-        let env = Env::default();
-        let owner = Address::generate(&env);
-        let learner = Address::generate(&env);
-        let first = Address::generate(&env);
-        let second = Address::generate(&env);
-        record_session_owner(&env, &learner, &owner);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let owner = Address::generate(&env);
+            let learner = Address::generate(&env);
+            let first = Address::generate(&env);
+            let second = Address::generate(&env);
+            p::record_session_owner(&env, &learner, &owner);
 
-        detect_cross_session_leak(&env, &first, &learner);
-        detect_cross_session_leak(&env, &first, &learner);
-        detect_cross_session_leak(&env, &second, &learner);
+            p::detect_cross_session_leak(&env, &first, &learner);
+            p::detect_cross_session_leak(&env, &first, &learner);
+            p::detect_cross_session_leak(&env, &second, &learner);
 
-        let offenders = contain_data_breach(&env, &learner);
-        assert_eq!(offenders.len(), 2);
-        assert!(offenders.contains(&first));
-        assert!(offenders.contains(&second));
+            let offenders = p::contain_data_breach(&env, &learner);
+            assert_eq!(offenders.len(), 2);
+            assert!(offenders.contains(&first));
+            assert!(offenders.contains(&second));
+        });
     }
 
     #[test]
     fn breach_report_is_scoped_per_learner() {
-        let env = Env::default();
-        let learner_a = Address::generate(&env);
-        let learner_b = Address::generate(&env);
-        let accessor = Address::generate(&env);
+        let (env, id) = test_env();
+        env.as_contract(&id, || {
+            let learner_a = Address::generate(&env);
+            let learner_b = Address::generate(&env);
+            let accessor = Address::generate(&env);
 
-        detect_cross_session_leak(&env, &accessor, &learner_a);
+            p::detect_cross_session_leak(&env, &accessor, &learner_a);
 
-        assert_eq!(contain_data_breach(&env, &learner_a).len(), 1);
-        assert_eq!(contain_data_breach(&env, &learner_b).len(), 0);
+            assert_eq!(p::contain_data_breach(&env, &learner_a).len(), 1);
+            assert_eq!(p::contain_data_breach(&env, &learner_b).len(), 0);
+        });
     }
 }
 // Additional module declarations
@@ -370,8 +419,13 @@ pub use outcome_authenticity::{
     OUTCOME_BURST_WINDOW_SECS, OUTCOME_INTERVENTION_THRESHOLD, OUTCOME_MIN_DISTINCT_BPS,
     OUTCOME_RESTORATION_COOLDOWN_SECS, OUTCOME_RISK_THRESHOLD,
 };
-pub use pagination::{
-    BoundedIteration, BudgetExceeded, OperationBudget, Pagination, MAX_PAGE_SIZE,
+pub use params::{
+    get_all_params, get_param, get_params_paginated, governance_admin_role, init_protocol_params,
+    key_cooldown_days, key_interest_rate_bps, key_min_bond, key_min_credit_score,
+    key_platform_fee_bps, key_sub_expiry_grace, key_tier_bronze, key_tier_gold, key_tier_silver,
+    set_param, ParamKey, DEFAULT_COOLDOWN_DAYS, DEFAULT_INTEREST_RATE_BPS, DEFAULT_MIN_BOND,
+    DEFAULT_MIN_CREDIT_SCORE, DEFAULT_PLATFORM_FEE_BPS, DEFAULT_SUB_EXPIRY_GRACE,
+    DEFAULT_TIER_BRONZE, DEFAULT_TIER_GOLD, DEFAULT_TIER_SILVER,
 };
 pub use pricing_protection::{
     compute_pricing_intervention, detect_price_coordination, enforce_fair_pricing,
@@ -501,10 +555,11 @@ pub use cross_contract_recovery::{
 // #866 — Cross-Chain State Synchronization
 // ---------------------------------------------------------------------------
 pub use cross_chain_sync::{
-    acknowledge_prepare, begin_atomic_xchain_op, compute_state_merkle_root, confirm_commit,
+    acknowledge_prepare, begin_atomic_xchain_op, cleanup_expired_op, compute_state_merkle_root, confirm_commit,
     confirm_rollback, expire_xchain_op, get_chain_isolation, get_inconsistency,
     get_xchain_op, initiate_rollback, is_chain_isolated, is_reorg_safe, isolate_chain,
-    lift_chain_isolation, record_inconsistency, record_reorg_event, require_finality,
+    get_chain_isolation_lift_proposal_id, lift_chain_isolation,
+    record_governance_proposal_passed, record_inconsistency, record_reorg_event, require_finality,
     validate_state_proof, AtomicXChainOp, ChainFinalityConfig, ChainIsolationRecord,
     CrossChainInconsistency, CrossChainStateProof, FinalityTier, XChainPhase,
     XChainSyncError, MAX_PARTICIPATING_CHAINS, MIN_FINALITY_CONFIRMATIONS,
@@ -576,6 +631,8 @@ pub use vrf::{
     MIN_VALIDATORS, DEFAULT_EPOCH_DURATION_SECS,
 };
 
+pub use zk_audit::{commit_audit_entry, verify_audit_commitment, AuditCommitment};
+
 pub use bft_consensus::{
     start_round, cast_prepare, cast_commit, finalize_round, fail_round,
     is_round_expired, verify_quorum_certificate, create_view_change,
@@ -584,6 +641,7 @@ pub use bft_consensus::{
     ConsensusRound, ConsensusPhase, QuorumCertificate, ViewChange,
     ViewChangeReason, ConsensusState, ConsensusError,
     ROUND_TIMEOUT_SECS, MAX_TIMEOUTS_BEFORE_EJECT,
+    cleanup_finalized_rounds, auto_cleanup_finalized_rounds, needs_cleanup, MAX_RETAINED_ROUNDS,
 };
 
 // Content protection exports
@@ -642,16 +700,18 @@ pub enum SharedError {
     ValidationError = 11,
     /// A cross-contract caller failed interface-registry verification.
     UnauthorizedContract = 12,
+    /// Division by zero attempted.
+    DivisionByZero = 13,
     /// Content access is denied due to insufficient permissions or invalid license.
-    ContentAccessDenied = 13,
+    ContentAccessDenied = 14,
     /// Intellectual property ownership cannot be verified or is disputed.
-    IPOwnershipInvalid = 14,
+    IPOwnershipInvalid = 15,
     /// Usage rights have been violated or exceeded allowed limits.
-    UsageRightsViolation = 15,
+    UsageRightsViolation = 16,
     /// Content encryption/decryption failed.
-    EncryptionError = 16,
+    EncryptionError = 17,
     /// Content piracy or unauthorized distribution detected.
-    PiracyDetected = 17,
+    PiracyDetected = 18,
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +731,18 @@ pub use algorithm_transparency::{
     RANKING_GAMING_WINDOW_SECS, RANKING_SCORE_DEVIATION_BPS,
     REVERSE_ENGINEERING_RISK_THRESHOLD,
 };
-pub use account_security::{CrossPlatformIdentity, is_identity_match};
+pub use account_security::{
+    appeal_lockout, clamp_lockout_duration, compute_correlation_score, compute_lockout_duration,
+    is_account_locked, is_identity_match, lockout_started_at, record_failed_attempt,
+    record_successful_login, AccountSecurityRecord, AppealError, CrossPlatformIdentity,
+    FraudAlert, FraudType, BEHAVIORAL_WINDOW_SECS, CROSS_PLATFORM_CORRELATION_THRESHOLD_BPS,
+    LOCKOUT_DURATION_SECS, MAX_DEVICE_SIGNATURES, MAX_FAILED_ATTEMPTS, MAX_LOCKOUT_SECS,
+};
+pub use network_authentication::{
+    get_peer_token, is_token_expired, issue_peer_token, peer_token_needs_rotation,
+    rotate_peer_token, token_expires_at, validate_peer_token, NetworkAuthError, NetworkAuthKey,
+    PeerAuthToken, TOKEN_ROTATION_INTERVAL_SECS,
+};
 pub use exit_facilitation::{
     evaluate_competition_protection, facilitate_migration, validate_dependency_necessity,
     CompetitionProtectionDecision, DataPortabilityPackage, DependencyValidationResult,
@@ -707,9 +778,12 @@ pub use mentor_wellness::{
     MAX_WEEKLY_HOURS, MIN_REST_HOURS,
 };
 pub use onboarding_protection::{
-    assess_admission_equity, compute_onboarding_protection, monitor_onboarding_access_patterns,
-    AccessMonitoringRecord, AdmissionEquity, OnboardingFairness, OnboardingProtectionRecord,
-    VerificationAuthenticity, BARRIER_GAMING_RISK_THRESHOLD, ONBOARDING_FAIRNESS_THRESHOLD,
+    assess_admission_equity, audit_onboarding_process, compute_onboarding_protection,
+    evaluate_onboarding_fairness, is_onboarding_restoration_eligible,
+    monitor_onboarding_access_patterns, restore_fair_onboarding_access,
+    verify_requirement_authenticity, AccessMonitoringRecord, AdmissionEquity, OnboardingAuditRecord,
+    OnboardingFairness, OnboardingProtectionRecord, VerificationAuthenticity,
+    BARRIER_GAMING_RISK_THRESHOLD, ONBOARDING_FAIRNESS_THRESHOLD,
     ONBOARDING_RESTORATION_COOLDOWN_SECS,
 };
 pub use skill_verification::{
@@ -721,14 +795,17 @@ pub use skill_verification::{
 pub use assessment_authenticity::{
     check_source_diversity, perform_consensus_validation, submit_validation,
     verify_assessment_authenticity, verify_blockchain_attestation, AuthenticityVerification,
-    ConsensusRecord, ValidationResult, ValidationSource, MAX_VALIDATION_AGE_SECS,
-    MIN_VALIDATION_SOURCES, VALIDATION_CONSENSUS_BPS,
+    ConsensusRecord, ValidationResult, ValidationSource, MAX_ASSESSMENT_SCORE,
+    MAX_VALIDATION_AGE_SECS, MIN_ASSESSMENT_SCORE, MIN_VALIDATION_SOURCES,
+    VALIDATION_CONSENSUS_BPS, validate_assessment_score,
 };
 pub use grade_inflation::{
     apply_inflation_adjustment, calculate_grade_distribution, detect_grade_inflation,
-    record_grade_correction, GradeCorrectionRecord, GradeDistributionStats,
-    InflationDetectionResult, MentorScoringAdjustment, INFLATION_PENALTY_BPS_PER_DETECTION,
-    INFLATION_WINDOW, MAX_INFLATION_RATE_BPS, MIN_SESSIONS_FOR_ANALYSIS, OUTLIER_ZSCORE_THRESHOLD,
+    record_grade_correction, exceeds_volume_adjusted_threshold, volume_adjusted_inflation_threshold,
+    GradeCorrectionRecord, GradeDistributionStats, InflationDetectionResult,
+    MentorScoringAdjustment, INFLATION_PENALTY_BPS_PER_DETECTION, INFLATION_WINDOW,
+    MAX_INFLATION_RATE_BPS, MIN_SESSIONS_FOR_ANALYSIS, OUTLIER_ZSCORE_THRESHOLD,
+    VOLUME_BASELINE_SESSIONS,
 };
 pub use assessment_security::{
     AssessmentMetrics, AssessmentRecord, AssessmentSecurity, AssessmentSecurityError,
@@ -772,3 +849,63 @@ pub use attack_detection::{
     evaluate_attack_risk, AttackDetectionResult, AttackEvent, AttackType,
     ATTACK_DETECTION_WINDOW_SECS, ATTACK_FLAG_THRESHOLD,
 };
+
+use soroban_sdk::{contracttype, symbol_short, Address, BytesN, Env, Symbol};
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct L2Integration {
+    pub network_id: u32,
+    pub finality_delay_secs: u64,
+    pub challenge_period_secs: u64,
+    pub last_l2_block: u64,
+    pub last_l1_commitment: u64,
+    pub emergency_shutdown: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrossLayerAuditLog {
+    pub operation_id: BytesN<32>,
+    pub contract_id: Address,
+    pub source_layer: Symbol,
+    pub target_layer: Symbol,
+    pub synchronized: bool,
+    pub observed_at: u64,
+}
+
+pub fn l2_finality_reached(env: &Env, integration: &L2Integration, l2_block_age_secs: u64) -> bool {
+    !integration.emergency_shutdown
+        && l2_block_age_secs >= integration.finality_delay_secs + integration.challenge_period_secs
+        && env.ledger().timestamp() >= integration.last_l1_commitment
+}
+
+pub fn record_cross_layer_audit(
+    env: &Env,
+    contract_id: &Address,
+    operation_id: &BytesN<32>,
+    source_layer: Symbol,
+    target_layer: Symbol,
+    synchronized: bool,
+) -> CrossLayerAuditLog {
+    let log = CrossLayerAuditLog {
+        operation_id: operation_id.clone(),
+        contract_id: contract_id.clone(),
+        source_layer,
+        target_layer,
+        synchronized,
+        observed_at: env.ledger().timestamp(),
+    };
+    env.events().publish(
+        (symbol_short!("xl"), symbol_short!("audit")),
+        (
+            log.operation_id.clone(),
+            log.contract_id.clone(),
+            log.source_layer.clone(),
+            log.target_layer.clone(),
+            log.synchronized,
+            log.observed_at,
+        ),
+    );
+    log
+}

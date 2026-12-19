@@ -16,6 +16,15 @@ const MODERATION_THRESHOLD: Symbol = symbol_short!("MOD_THR");
 const DEFAULT_REPUTATION_THRESHOLD: i128 = 10;
 const DEFAULT_MIN_POST_STAKE: i128 = 1_000_000; // 0.001 MNT
 const DEFAULT_MODERATION_THRESHOLD: u32 = 3;
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const MAX_POSTS_PER_DAY: u32 = 10;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostRateLimit {
+    pub day: u64,
+    pub count: u32,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +69,7 @@ pub struct Post {
     pub downvotes: i128,
     pub reply_count: u32,
     pub moderation_count: u32,
+    pub deleted: bool,
 }
 
 #[contracttype]
@@ -102,6 +112,15 @@ pub struct UserReputation {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForumStats {
+    pub total_posts: u32,
+    pub total_replies: u32,
+    pub active_posts: u32,
+    pub total_staked_mnt: i128,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     /// Contract-isolated storage namespace root (#826).
@@ -110,12 +129,17 @@ pub enum DataKey {
     Reply(u32),
     Category(u32),
     UserReputation(Address),
+    PostCountThisPeriod(Address),
     Vote(u32, Address),      // For posts
     ReplyVote(u32, Address), // For replies
     Moderation(u32, Address),
     CategoryPost(u32, u32), // category_id, post_id
     UserPost(Address, u32),
     UserReply(Address, u32),
+    TotalPosts,
+    TotalReplies,
+    ActivePosts,
+    TotalStakedMnt,
 }
 
 #[contract]
@@ -160,6 +184,10 @@ impl ForumContract {
             .set(&MODERATION_THRESHOLD, &mod_threshold);
         env.storage().persistent().set(&POST_COUNT, &0u32);
         env.storage().persistent().set(&CATEGORY_COUNT, &0u32);
+        env.storage().persistent().set(&DataKey::TotalPosts, &0u32);
+        env.storage().persistent().set(&DataKey::TotalReplies, &0u32);
+        env.storage().persistent().set(&DataKey::ActivePosts, &0u32);
+        env.storage().persistent().set(&DataKey::TotalStakedMnt, &0i128);
 
         // Create default categories
         Self::create_default_categories(&env);
@@ -175,6 +203,20 @@ impl ForumContract {
         stake_amount: i128,
     ) -> u32 {
         author.require_auth();
+
+        let day = env.ledger().timestamp() / SECONDS_PER_DAY;
+        let rate_key = DataKey::PostCountThisPeriod(author.clone());
+        let posts_this_day = match env
+            .storage()
+            .persistent()
+            .get::<_, PostRateLimit>(&rate_key)
+        {
+            Some(limit) if limit.day == day => limit.count,
+            _ => 0,
+        };
+        if posts_this_day >= MAX_POSTS_PER_DAY {
+            panic!("post rate limit exceeded");
+        }
 
         let min_stake: i128 = env
             .storage()
@@ -226,7 +268,7 @@ impl ForumContract {
             id: count,
             author: author.clone(),
             title,
-            content_hash,
+            content_hash: content_hash.clone(),
             post_type,
             category_id,
             status: PostStatus::Active,
@@ -237,9 +279,17 @@ impl ForumContract {
             downvotes: 0,
             reply_count: 0,
             moderation_count: 0,
+            deleted: false,
         };
 
         env.storage().persistent().set(&POST_COUNT, &count);
+        env.storage().persistent().set(
+            &rate_key,
+            &PostRateLimit {
+                day,
+                count: posts_this_day + 1,
+            },
+        );
         env.storage().persistent().set(&DataKey::Post(count), &post);
         env.storage()
             .persistent()
@@ -247,6 +297,12 @@ impl ForumContract {
         env.storage()
             .persistent()
             .set(&DataKey::UserPost(author.clone(), count), &true);
+        let total_posts = env.storage().persistent().get(&DataKey::TotalPosts).unwrap_or(0u32);
+        env.storage().persistent().set(&DataKey::TotalPosts, &total_posts.checked_add(1).expect("total posts overflow"));
+        let active_posts = env.storage().persistent().get(&DataKey::ActivePosts).unwrap_or(0u32);
+        env.storage().persistent().set(&DataKey::ActivePosts, &active_posts.checked_add(1).expect("active posts overflow"));
+        let total_staked = env.storage().persistent().get(&DataKey::TotalStakedMnt).unwrap_or(0i128);
+        env.storage().persistent().set(&DataKey::TotalStakedMnt, &total_staked.checked_add(stake_amount).expect("total stake overflow"));
 
         // Update user reputation
         Self::update_user_reputation(&env, &author, |rep| UserReputation {
@@ -259,10 +315,19 @@ impl ForumContract {
 
         env.events().publish(
             (symbol_short!("FRM"), symbol_short!("POST_CR"), count),
-            (author, post_type_clone, category_id, stake_amount),
+            (author, post_type_clone, category_id, stake_amount, content_hash),
         );
 
         count
+    }
+
+    /// Check a post's committed content hash against a supplied value.
+    pub fn verify_post_content(env: Env, post_id: u32, content_hash: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .get::<_, Post>(&DataKey::Post(post_id))
+            .map(|post| post.content_hash == content_hash)
+            .unwrap_or(false)
     }
 
     pub fn create_reply(
@@ -275,7 +340,7 @@ impl ForumContract {
         author.require_auth();
 
         let post = Self::get_post(env.clone(), post_id);
-        if post.status != PostStatus::Active {
+        if post.status != PostStatus::Active || post.deleted {
             panic!("post not active");
         }
 
@@ -325,6 +390,10 @@ impl ForumContract {
         env.storage()
             .persistent()
             .set(&DataKey::Post(post_id), &updated_post);
+        let total_replies = env.storage().persistent().get(&DataKey::TotalReplies).unwrap_or(0u32);
+        env.storage().persistent().set(&DataKey::TotalReplies, &total_replies.checked_add(1).expect("total replies overflow"));
+        let total_staked = env.storage().persistent().get(&DataKey::TotalStakedMnt).unwrap_or(0i128);
+        env.storage().persistent().set(&DataKey::TotalStakedMnt, &total_staked.checked_add(stake_amount).expect("total stake overflow"));
 
         // Update user reputation
         Self::update_user_reputation(&env, &author, |rep| UserReputation {
@@ -344,7 +413,7 @@ impl ForumContract {
         voter.require_auth();
 
         let mut post = Self::get_post(env.clone(), post_id);
-        if post.status != PostStatus::Active {
+        if post.status != PostStatus::Active || post.deleted {
             panic!("post not active");
         }
 
@@ -459,7 +528,7 @@ impl ForumContract {
             panic!("only post author can mark best answer");
         }
 
-        if post.status != PostStatus::Active {
+        if post.status != PostStatus::Active || post.deleted {
             panic!("post not active");
         }
 
@@ -563,7 +632,13 @@ impl ForumContract {
                 ModerationAction::Hide => post.status = PostStatus::Hidden,
                 ModerationAction::Lock => post.status = PostStatus::Locked,
                 ModerationAction::Delete => {
+                    let was_active = post.status == PostStatus::Active;
                     post.status = PostStatus::Deleted;
+                    post.deleted = true;
+                    if was_active {
+                        let active_posts = env.storage().persistent().get(&DataKey::ActivePosts).unwrap_or(0u32);
+                        env.storage().persistent().set(&DataKey::ActivePosts, &active_posts.saturating_sub(1));
+                    }
                     // Refund stakes proportionally
                     let refund_amount = post.stake_amount / 2;
                     Self::transfer_tokens(
@@ -588,6 +663,43 @@ impl ForumContract {
         env.events().publish(
             (symbol_short!("FRM"), symbol_short!("MOD_ACT"), target_id),
             (moderator, is_reply, action),
+        );
+    }
+
+    pub fn delete_post(env: Env, author: Address, post_id: u32) {
+        author.require_auth();
+
+        let mut post = Self::get_post(env.clone(), post_id);
+        if post.author != author {
+            panic!("only post author can delete post");
+        }
+        if post.deleted || post.status == PostStatus::Deleted {
+            panic!("post already deleted");
+        }
+
+        let was_active = post.status == PostStatus::Active;
+        post.status = PostStatus::Deleted;
+        post.deleted = true;
+        post.updated_at = env.ledger().timestamp();
+
+        if was_active {
+            let active_posts = env
+                .storage()
+                .persistent()
+                .get(&DataKey::ActivePosts)
+                .unwrap_or(0u32);
+            env.storage()
+                .persistent()
+                .set(&DataKey::ActivePosts, &active_posts.saturating_sub(1));
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Post(post_id), &post);
+
+        env.events().publish(
+            (symbol_short!("FRM"), symbol_short!("POST_DEL"), post_id),
+            author,
         );
     }
 
@@ -666,6 +778,15 @@ impl ForumContract {
             })
     }
 
+    pub fn get_forum_stats(env: Env) -> ForumStats {
+        ForumStats {
+            total_posts: env.storage().persistent().get(&DataKey::TotalPosts).unwrap_or(0),
+            total_replies: env.storage().persistent().get(&DataKey::TotalReplies).unwrap_or(0),
+            active_posts: env.storage().persistent().get(&DataKey::ActivePosts).unwrap_or(0),
+            total_staked_mnt: env.storage().persistent().get(&DataKey::TotalStakedMnt).unwrap_or(0),
+        }
+    }
+
     pub fn get_posts_by_category(env: Env, category_id: u32, limit: u32) -> Vec<u32> {
         let mut posts = Vec::new(&env);
         let max_results = limit;
@@ -681,7 +802,7 @@ impl ForumContract {
                 .persistent()
                 .get::<_, Post>(&DataKey::Post(current_id))
             {
-                if post.category_id == category_id && post.status == PostStatus::Active {
+                if post.category_id == category_id && post.status == PostStatus::Active && !post.deleted {
                     posts.push_back(current_id);
                     found += 1;
                 }
@@ -689,6 +810,16 @@ impl ForumContract {
         }
 
         posts
+    }
+
+    pub fn is_parent_deleted(env: Env, post_id: u32) -> bool {
+        let post = Self::get_post(env, post_id);
+        post.deleted || post.status == PostStatus::Deleted
+    }
+
+    pub fn is_reply_orphaned(env: Env, reply_id: u32) -> bool {
+        let reply = Self::get_reply(env.clone(), reply_id);
+        Self::is_parent_deleted(env, reply.post_id)
     }
 
     pub fn get_replies_by_post(env: Env, post_id: u32, limit: u32) -> Vec<u32> {
@@ -1012,5 +1143,100 @@ mod tests {
 
         let responder_rep = forum.get_user_reputation(&responder);
         assert_eq!(responder_rep.reputation, 50); // Best answer bonus
+    }
+
+    #[test]
+    fn test_post_rate_limit_and_daily_reset() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let forum_id = env.register_contract(None, ForumContract);
+        let token_id = env.register_contract(None, MockMntToken);
+        let forum = ForumContractClient::new(&env, &forum_id);
+        let token = MockMntTokenClient::new(&env, &token_id);
+
+        let admin = Address::generate(&env);
+        let author = Address::generate(&env);
+        forum.initialize(
+            &admin,
+            &token_id,
+            &Some(10i128),
+            &Some(1_000_000i128),
+            &Some(3u32),
+        );
+        token.mint(&author, &100_000_000i128);
+
+        let title = Bytes::from_slice(&env, b"Post");
+        let hash = BytesN::from_array(&env, &[3u8; 32]);
+        for _ in 0..MAX_POSTS_PER_DAY {
+            forum.create_post(
+                &author,
+                &title,
+                &hash,
+                &PostType::Question,
+                &1,
+                &1_000_000i128,
+            );
+        }
+        assert!(forum
+            .try_create_post(
+                &author,
+                &title,
+                &hash,
+                &PostType::Question,
+                &1,
+                &1_000_000i128
+            )
+            .is_err());
+
+        env.ledger().set_timestamp(SECONDS_PER_DAY);
+        let post_id = forum.create_post(
+            &author,
+            &title,
+            &hash,
+            &PostType::Question,
+            &1,
+            &1_000_000i128,
+        );
+        assert_eq!(post_id, MAX_POSTS_PER_DAY + 1);
+    }
+
+    #[test]
+    fn test_verify_post_content() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let forum_id = env.register_contract(None, ForumContract);
+        let token_id = env.register_contract(None, MockMntToken);
+        let forum = ForumContractClient::new(&env, &forum_id);
+        let token = MockMntTokenClient::new(&env, &token_id);
+
+        let admin = Address::generate(&env);
+        let author = Address::generate(&env);
+        forum.initialize(
+            &admin,
+            &token_id,
+            &Some(10i128),
+            &Some(1_000_000i128),
+            &Some(3u32),
+        );
+        token.mint(&author, &10_000_000i128);
+
+        let hash = BytesN::from_array(&env, &[5u8; 32]);
+        let post_id = forum.create_post(
+            &author,
+            &Bytes::from_slice(&env, b"Post"),
+            &hash,
+            &PostType::Question,
+            &1,
+            &1_000_000i128,
+        );
+
+        assert!(forum.verify_post_content(&post_id, &hash));
+        assert!(!forum.verify_post_content(
+            &post_id,
+            &BytesN::from_array(&env, &[6u8; 32])
+        ));
+        assert!(!forum.verify_post_content(&999, &hash));
     }
 }
