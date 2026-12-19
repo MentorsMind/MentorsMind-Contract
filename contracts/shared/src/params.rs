@@ -81,6 +81,10 @@ pub fn key_tier_gold() -> Symbol { symbol_short!("TIER_GLD") }
 /// Default: 604_800 (= 7 days).
 pub fn key_sub_expiry_grace() -> Symbol { symbol_short!("SUB_EXP") }
 
+/// System load level above which dynamic fees surge (#1566).
+/// Default: 1000 (load units). Above twice this value, fees hit the maximum.
+pub fn key_high_load_threshold() -> Symbol { symbol_short!("HI_LOAD") }
+
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
 // ---------------------------------------------------------------------------
@@ -94,6 +98,7 @@ pub const DEFAULT_TIER_BRONZE: i128       = 100;
 pub const DEFAULT_TIER_SILVER: i128       = 500;
 pub const DEFAULT_TIER_GOLD: i128         = 2_000;
 pub const DEFAULT_SUB_EXPIRY_GRACE: i128  = 7 * 24 * 60 * 60; // 7 days in seconds
+pub const DEFAULT_HIGH_LOAD_THRESHOLD: i128 = 1_000;
 
 // ---------------------------------------------------------------------------
 // RBAC role name used to gate set_param
