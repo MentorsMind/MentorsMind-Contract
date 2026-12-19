@@ -60,6 +60,7 @@ pub struct ProposalRecord {
     pub function:       Symbol,
     pub args:           Vec<Val>,
     pub approval_count: u32,
+    pub threshold_at_creation: u32,
     pub expiry:         u64,
     pub executed:       bool,
     pub cancelled:      bool,
@@ -207,6 +208,7 @@ impl MultisigAdminContract {
         let count: u32 = env.storage().instance().get(&DataKey::ProposalCount).unwrap_or(0);
         let new_id = count.checked_add(1).expect("proposal count overflow");
         env.storage().instance().set(&DataKey::ProposalCount, &new_id);
+        let threshold_at_creation: u32 = env.storage().instance().get(&DataKey::Threshold).unwrap();
         let expiry = env.ledger().timestamp().checked_add(EXPIRY_SECONDS).expect("expiry overflow");
         let proposal = ProposalRecord {
             id: new_id,
@@ -215,6 +217,7 @@ impl MultisigAdminContract {
             function,
             args,
             approval_count: 1,
+            threshold_at_creation,
             expiry,
             executed: false,
             cancelled: false,
@@ -281,7 +284,9 @@ impl MultisigAdminContract {
         if proposal.cancelled { return Err(Error::Cancelled); }
         if env.ledger().timestamp() > proposal.expiry { return Err(Error::Expired); }
         let threshold: u32 = env.storage().instance().get(&DataKey::Threshold).unwrap();
-        if proposal.approval_count < threshold { return Err(Error::BelowThreshold); }
+        if proposal.approval_count < proposal.threshold_at_creation.max(threshold) {
+            return Err(Error::BelowThreshold);
+        }
 
         // Mark executed before dispatch (prevents re-entrancy)
         proposal.executed = true;
@@ -1378,6 +1383,7 @@ mod test {
 
         let proposal = f.client().get_proposal(&pid1);
         assert_eq!(proposal.approval_count, 1u32);
+        assert_eq!(proposal.threshold_at_creation, 3u32);
         assert_eq!(proposal.proposer, f.signers[0]);
         assert_eq!(proposal.executed, false);
         assert_eq!(proposal.cancelled, false);
@@ -1472,6 +1478,52 @@ mod test {
         f.client().sign_action(&f.signers[3], &pid3);
         f.client().sign_action(&f.signers[4], &pid3);
         assert_eq!(f.client().try_execute_action(&pid3), Err(Ok(Error::InvalidThreshold)));
+    }
+
+    #[test]
+    fn test_execution_uses_threshold_at_creation_after_threshold_decrease() {
+        let f = Fixture::setup();
+        let target = Address::generate(&f.env);
+        let pending_pid = f.propose(&target, "do_thing");
+        f.client().sign_action(&f.signers[1], &pending_pid);
+
+        let threshold_pid = f.threshold_proposal(2u32);
+        f.sign_n(threshold_pid, 3);
+        f.client().execute_action(&threshold_pid);
+        assert_eq!(f.client().get_threshold(), 2u32);
+
+        assert_eq!(
+            f.client().try_execute_action(&pending_pid),
+            Err(Ok(Error::BelowThreshold))
+        );
+        f.client().sign_action(&f.signers[2], &pending_pid);
+        assert_ne!(
+            f.client().try_execute_action(&pending_pid),
+            Err(Ok(Error::BelowThreshold))
+        );
+    }
+
+    #[test]
+    fn test_execution_uses_current_threshold_after_threshold_increase() {
+        let f = Fixture::setup();
+        let target = Address::generate(&f.env);
+        let pending_pid = f.propose(&target, "do_thing");
+        f.sign_n(pending_pid, 3);
+
+        let threshold_pid = f.threshold_proposal(4u32);
+        f.sign_n(threshold_pid, 3);
+        f.client().execute_action(&threshold_pid);
+        assert_eq!(f.client().get_threshold(), 4u32);
+
+        assert_eq!(
+            f.client().try_execute_action(&pending_pid),
+            Err(Ok(Error::BelowThreshold))
+        );
+        f.client().sign_action(&f.signers[3], &pending_pid);
+        assert_ne!(
+            f.client().try_execute_action(&pending_pid),
+            Err(Ok(Error::BelowThreshold))
+        );
     }
 
     #[test]
