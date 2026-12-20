@@ -374,7 +374,13 @@ impl OracleContract {
         }
 
         let interactions = Self::_track_mev_interaction(&env, &feeder);
-        let mev_flag = detect_atomic_arbitrage(&env, &feeder, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &feeder,
+            interactions,
+            price,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             panic!("protocol isolation: MEV arbitrage detected");
         }
@@ -629,9 +635,16 @@ impl OracleContract {
 
         let caller = env.invoker();
         let interactions = Self::_track_mev_interaction(&env, &caller);
-        let mev_flag = detect_atomic_arbitrage(&env, &caller, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &caller,
+            interactions,
+            spot,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if mev_flag.risk_score >= MEV_ARBITRAGE_RISK_THRESHOLD {
-            let extraction = compute_mev_redistribution(&env, deviation_bps, &mev_flag);
+            let extraction = compute_mev_redistribution(&env, spot, &mev_flag);
+            Self::_add_to_mev_pool(&env, &asset, extraction.extracted_amount);
             let record = record_mev_monitoring(
                 &env,
                 symbol_short!("oracle"),
@@ -1014,6 +1027,25 @@ impl OracleContract {
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    /// Accumulate captured MEV into the asset's redistribution pool, which is
+    /// paid out to affected parties by the protocol.
+    fn _add_to_mev_pool(env: &Env, asset: &Symbol, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = (symbol_short!("MEVPOOL"), asset.clone());
+        let pool: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&key, &pool.saturating_add(amount));
+    }
+
+    /// Return the MEV captured so far for `asset`, awaiting redistribution.
+    pub fn get_mev_redistribution_pool(env: Env, asset: Symbol) -> i128 {
+        let key = (symbol_short!("MEVPOOL"), asset);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
 
     fn _track_mev_interaction(env: &Env, caller: &Address) -> u32 {
         let key = (MEV_INTERACTION, caller.clone(), env.ledger().sequence());

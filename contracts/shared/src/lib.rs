@@ -515,7 +515,8 @@ pub use community_protection::{
     COMMUNITY_INTERVENTION_THRESHOLD,
 };
 pub use mev_protection::{
-    detect_atomic_arbitrage, enforce_protocol_isolation, compute_mev_redistribution, record_mev_monitoring,
+    detect_atomic_arbitrage, enforce_protocol_isolation, compute_mev_redistribution, split_redistribution, record_mev_monitoring,
+    MEV_UNKNOWN_TIME_DELTA_SECS,
     MevProtectionFlag, FairValueExtractionRecord, MevMonitoringRecord,
     MEV_ARBITRAGE_RISK_THRESHOLD, DEFAULT_MEV_PENALTY_BPS, MAX_MEV_PENALTY_BPS,
 };

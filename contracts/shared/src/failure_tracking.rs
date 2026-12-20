@@ -151,6 +151,16 @@ pub fn should_offer_manual_recovery(attempt_number: u32) -> bool {
     attempt_number >= MANUAL_RECOVERY_THRESHOLD
 }
 
+/// Stamp the manual-recovery audit fields on a failure record.
+///
+/// `manual_recovery_at` is the current ledger timestamp and
+/// `manual_recovery_reason` is the caller-supplied justification hash.
+pub fn mark_manual_recovery(env: &Env, failure: &mut ReleaseFailure, reason_hash: BytesN<32>) {
+    failure.recovery_state = RecoveryState::Recovered;
+    failure.manual_recovery_at = env.ledger().timestamp();
+    failure.manual_recovery_reason = reason_hash;
+}
+
 /// Check if the escrow has exceeded max attempts
 pub fn is_max_attempts_exceeded(attempt_number: u32) -> bool {
     attempt_number >= MAX_AUTO_RELEASE_ATTEMPTS
@@ -159,6 +169,32 @@ pub fn is_max_attempts_exceeded(attempt_number: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Ledger;
+
+    #[test]
+    fn test_mark_manual_recovery_populates_audit_fields() {
+        let env = Env::default();
+        env.ledger().with_mut(|l| l.timestamp = 12_345);
+        let mut failure = ReleaseFailure {
+            escrow_id: 1,
+            attempt_number: 5,
+            max_attempts: 10,
+            classification: FailureClassification::Temporary,
+            last_failure_time: 100,
+            next_retry_time: 200,
+            error_hash: BytesN::from_array(&env, &[1u8; 32]),
+            recovery_state: RecoveryState::Retrying,
+            manual_recovery_at: 0,
+            manual_recovery_reason: BytesN::from_array(&env, &[0u8; 32]),
+        };
+        let reason = BytesN::from_array(&env, &[7u8; 32]);
+
+        mark_manual_recovery(&env, &mut failure, reason.clone());
+
+        assert_eq!(failure.manual_recovery_at, 12_345);
+        assert_eq!(failure.manual_recovery_reason, reason);
+        assert_eq!(failure.recovery_state, RecoveryState::Recovered);
+    }
 
     #[test]
     fn test_exponential_backoff_calculation() {

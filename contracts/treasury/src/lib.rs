@@ -1074,7 +1074,13 @@ impl TreasuryContract {
         }
         // ─────────────────────────────────────────────────────────────────────────
 
-        let mev_flag = detect_atomic_arbitrage(&env, &admin, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &admin,
+            interactions,
+            0,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             return Err(Error::ReentrancyGuardPaused); // Treat as isolated/blocked
         }
@@ -1668,7 +1674,13 @@ impl TreasuryContract {
         }
 
         let interactions = Self::_track_mev_interaction(&env, &admin);
-        let mev_flag = detect_atomic_arbitrage(&env, &admin, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &admin,
+            interactions,
+            0,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             return Err(Error::ReentrancyGuardPaused);
         }
