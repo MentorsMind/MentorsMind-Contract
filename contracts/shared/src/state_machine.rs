@@ -14,25 +14,53 @@ pub trait StateMachine {
         to.clone()
     }
 
-    /// Atomic transition with validation checkpoints (enhanced for safety)
-    /// Default implementation; contracts can override for custom validation
+    /// Contract-overridable pre-condition hook, run by `atomic_transition`
+    /// when `pre_checks` is true. Default: always `Ok(())`.
+    fn validate_pre_condition(
+        _env: &Env,
+        _from: &Self::State,
+        _to: &Self::State,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Contract-overridable post-condition hook, run by `atomic_transition`
+    /// when `post_checks` is true. Default: always `Ok(())`.
+    fn validate_post_condition(
+        _env: &Env,
+        _from: &Self::State,
+        _to: &Self::State,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Atomic transition with validation checkpoints (enhanced for safety).
+    /// `pre_checks` / `post_checks` opt into the `validate_pre_condition` and
+    /// `validate_post_condition` hooks. Contracts can override the hooks.
     fn atomic_transition(
         env: &Env,
         from: &Self::State,
         to: &Self::State,
-        _pre_checks: bool,
-        _post_checks: bool,
+        pre_checks: bool,
+        post_checks: bool,
     ) -> Result<Self::State, &'static str> {
         // Pre-condition: current state must be valid
         if !Self::is_valid_transition(env, from, to) {
             return Err("Invalid state transition");
         }
 
+        // Opt-in pre-condition hook: a failure blocks the transition.
+        if pre_checks {
+            Self::validate_pre_condition(env, from, to)?;
+        }
+
         // Perform transition
         let new_state = to.clone();
 
-        // Post-condition: new state should be reachable
-        // (In base implementation, this is already validated above)
+        // Opt-in post-condition hook: checked against the resulting state.
+        if post_checks {
+            Self::validate_post_condition(env, from, &new_state)?;
+        }
 
         Ok(new_state)
     }
@@ -136,5 +164,78 @@ impl StateMachine for ISAStatus {
                 | (ISAStatus::Repayment, ISAStatus::Completed)
                 | (ISAStatus::Repayment, ISAStatus::Defaulted)
         )
+    }
+}
+
+#[cfg(test)]
+mod atomic_hook_tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Light {
+        Off,
+        On,
+        Broken,
+    }
+
+    struct Switch;
+
+    impl StateMachine for Switch {
+        type State = Light;
+
+        fn is_valid_transition(_env: &Env, from: &Light, to: &Light) -> bool {
+            matches!(
+                (from, to),
+                (Light::Off, Light::On) | (Light::On, Light::Off) | (Light::On, Light::Broken)
+            )
+        }
+
+        fn validate_pre_condition(
+            _env: &Env,
+            _from: &Light,
+            to: &Light,
+        ) -> Result<(), &'static str> {
+            if *to == Light::Broken {
+                return Err("pre blocked");
+            }
+            Ok(())
+        }
+
+        fn validate_post_condition(
+            _env: &Env,
+            _from: &Light,
+            to: &Light,
+        ) -> Result<(), &'static str> {
+            if *to == Light::On {
+                return Err("post blocked");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_failing_pre_condition_blocks_transition() {
+        let env = Env::default();
+        let blocked = Switch::atomic_transition(&env, &Light::On, &Light::Broken, true, false);
+        assert_eq!(blocked, Err("pre blocked"));
+        // Without pre_checks the hook is not consulted.
+        let allowed = Switch::atomic_transition(&env, &Light::On, &Light::Broken, false, false);
+        assert_eq!(allowed, Ok(Light::Broken));
+    }
+
+    #[test]
+    fn test_failing_post_condition_blocks_transition() {
+        let env = Env::default();
+        let blocked = Switch::atomic_transition(&env, &Light::Off, &Light::On, false, true);
+        assert_eq!(blocked, Err("post blocked"));
+        let allowed = Switch::atomic_transition(&env, &Light::Off, &Light::On, false, false);
+        assert_eq!(allowed, Ok(Light::On));
+    }
+
+    #[test]
+    fn test_invalid_transition_still_rejected_with_checks() {
+        let env = Env::default();
+        let result = Switch::atomic_transition(&env, &Light::Off, &Light::Broken, true, true);
+        assert_eq!(result, Err("Invalid state transition"));
     }
 }

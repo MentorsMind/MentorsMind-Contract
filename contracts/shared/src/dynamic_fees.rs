@@ -1,4 +1,8 @@
-use crate::params::{get_param, key_high_load_threshold, DEFAULT_HIGH_LOAD_THRESHOLD};
+use crate::params::{
+    get_param, key_fee_gaming_max_transactions, key_fee_gaming_min_volume,
+    key_high_load_threshold, DEFAULT_FEE_GAMING_MAX_TRANSACTIONS, DEFAULT_FEE_GAMING_MIN_VOLUME,
+    DEFAULT_HIGH_LOAD_THRESHOLD,
+};
 use soroban_sdk::{contracterror, contracttype, Env};
 
 // ---------------------------------------------------------------------------
@@ -118,13 +122,27 @@ pub fn last_fee_adjusted_at(env: &Env) -> Option<u64> {
     env.storage().instance().get(&FeeDataKey::LastFeeAdjustedAt)
 }
 
+/// Flags users who split volume into many small transactions to game fixed
+/// costs or rounding. Both thresholds are governance parameters
+/// (`key_fee_gaming_max_transactions`, `key_fee_gaming_min_volume`) read live
+/// on every call, falling back to the compile-time defaults.
 pub fn detect_fee_gaming(
-    _env: &Env,
+    env: &Env,
     recent_transactions: u32,
     total_volume: i128,
 ) -> FeeEvasionResult {
+    let max_transactions = get_param(
+        env,
+        &key_fee_gaming_max_transactions(),
+        DEFAULT_FEE_GAMING_MAX_TRANSACTIONS,
+    );
+    let min_volume = get_param(
+        env,
+        &key_fee_gaming_min_volume(),
+        DEFAULT_FEE_GAMING_MIN_VOLUME,
+    );
     // If a user is doing many small transactions to game fixed cost aspects or rounding
-    if recent_transactions > 20 && total_volume < 500_000 {
+    if (recent_transactions as i128) > max_transactions && total_volume < min_volume {
         return FeeEvasionResult {
             is_evading: true,
             evasion_score: 90,
@@ -234,5 +252,42 @@ mod threshold_param_tests {
 
         // Emergency boundary follows the governed value (2 * 2000 = 4000).
         assert_eq!(calculate_dynamic_fee(&env, 4001, 0).fee_bps, MAX_FEE_BPS);
+    }
+}
+
+#[cfg(test)]
+mod fee_gaming_param_tests {
+    use super::*;
+    use crate::params::{key_fee_gaming_max_transactions, key_fee_gaming_min_volume, ParamKey};
+
+    #[test]
+    fn test_fee_gaming_default_thresholds() {
+        let env = Env::default();
+        // 21 transactions with volume below 500_000 is flagged by default.
+        assert!(detect_fee_gaming(&env, 21, 499_999).is_evading);
+        // 20 transactions is not above the default threshold.
+        assert!(!detect_fee_gaming(&env, 20, 499_999).is_evading);
+        // Volume at the default threshold is not below it.
+        assert!(!detect_fee_gaming(&env, 21, 500_000).is_evading);
+    }
+
+    #[test]
+    fn test_fee_gaming_governed_thresholds_change_detection() {
+        let env = Env::default();
+        // Lowering the governed transaction ceiling flags a user with 6 transactions.
+        env.storage()
+            .persistent()
+            .set(&ParamKey::Param(key_fee_gaming_max_transactions()), &5i128);
+        let result = detect_fee_gaming(&env, 6, 100_000);
+        assert!(result.is_evading);
+        assert_eq!(result.evasion_score, 90);
+
+        // Raising the governed volume floor above the user's volume still flags them;
+        // lowering it below the user's volume clears the flag.
+        env.storage()
+            .persistent()
+            .set(&ParamKey::Param(key_fee_gaming_min_volume()), &50_000i128);
+        assert!(!detect_fee_gaming(&env, 6, 100_000).is_evading);
+        assert_eq!(detect_fee_gaming(&env, 6, 100_000).evasion_score, 0);
     }
 }

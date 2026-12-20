@@ -35,6 +35,39 @@ impl StateMachine for EscrowStatus {
             | (EscrowStatus::Pending,  EscrowStatus::Refunded)
         )
     }
+
+    /// Invariants checked before a transition when `pre_checks` is requested:
+    /// a terminal escrow cannot move again and a self-transition is rejected.
+    fn validate_pre_condition(
+        _env: &Env,
+        from: &Self::State,
+        to: &Self::State,
+    ) -> Result<(), &'static str> {
+        let terminal = matches!(
+            from,
+            EscrowStatus::Released | EscrowStatus::Refunded | EscrowStatus::Resolved
+        );
+        if terminal {
+            return Err("escrow: terminal state cannot transition");
+        }
+        if from == to {
+            return Err("escrow: self transition");
+        }
+        Ok(())
+    }
+
+    /// Invariant checked after a transition when `post_checks` is requested:
+    /// no escrow may re-enter the pre-funding `Pending` state.
+    fn validate_post_condition(
+        _env: &Env,
+        _from: &Self::State,
+        to: &Self::State,
+    ) -> Result<(), &'static str> {
+        if *to == EscrowStatus::Pending {
+            return Err("escrow: cannot re-enter pending");
+        }
+        Ok(())
+    }
 }
 
 #[contracttype]

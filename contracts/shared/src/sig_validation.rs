@@ -419,6 +419,40 @@ mod tests {
         });
     }
 
+    /// #1575: a deadline 25 hours out is rejected by the ceiling check.
+    #[test]
+    #[should_panic(expected = "sig: deadline too far")]
+    fn test_deadline_25_hours_ahead_rejected() {
+        let env = env_at(1_000);
+        env.mock_all_auths();
+
+        let contract_id = env.register_contract(None, crate::sig_validation::tests::DummyContract);
+        let signer = Address::generate(&env);
+
+        let payload = make_payload(&env, contract_id.clone(), 0, 1_000 + 25 * 60 * 60);
+
+        env.as_contract(&contract_id, || {
+            validate_and_consume_nonce(&env, &signer, &payload);
+        });
+    }
+
+    /// #1575: a deadline 23 hours out is inside the ceiling and is accepted.
+    #[test]
+    fn test_deadline_23_hours_ahead_accepted() {
+        let env = env_at(1_000);
+        env.mock_all_auths();
+
+        let contract_id = env.register_contract(None, crate::sig_validation::tests::DummyContract);
+        let signer = Address::generate(&env);
+
+        let payload = make_payload(&env, contract_id.clone(), 0, 1_000 + 23 * 60 * 60);
+
+        env.as_contract(&contract_id, || {
+            let new_nonce = validate_and_consume_nonce(&env, &signer, &payload);
+            assert_eq!(new_nonce, 1);
+        });
+    }
+
     #[test]
     fn test_sequential_nonces_accepted() {
         let env = env_at(1_000);
