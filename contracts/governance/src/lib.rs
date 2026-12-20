@@ -710,6 +710,7 @@ impl GovernanceContract {
             &snapshot_contract,
             &Symbol::new(&env, "record_snapshot_page"),
             (
+                env.current_contract_address(),
                 count,
                 0u32,
                 shared::pagination::MAX_PAGE_SIZE,
@@ -726,7 +727,7 @@ impl GovernanceContract {
             env.invoke_contract::<()>(
                 &snapshot_contract,
                 &Symbol::new(&env, "snapshot_complete"),
-                (count,).into_val(&env),
+                (env.current_contract_address(), count).into_val(&env),
             );
         }
 
@@ -831,7 +832,7 @@ impl GovernanceContract {
         env.invoke_contract::<()>(
             &snapshot_contract,
             &Symbol::new(&env, "record_snapshot_page"),
-            (snapshot_id, start_index, page_size).into_val(&env),
+            (env.current_contract_address(), snapshot_id, start_index, page_size).into_val(&env),
         );
     }
 
@@ -847,7 +848,7 @@ impl GovernanceContract {
         env.invoke_contract::<()>(
             &snapshot_contract,
             &Symbol::new(&env, "snapshot_complete"),
-            (snapshot_id,).into_val(&env),
+            (env.current_contract_address(), snapshot_id).into_val(&env),
         );
     }
 
@@ -2602,6 +2603,7 @@ mod tests {
     impl MockSnapshot {
         pub fn record_snapshot_page(
             env: Env,
+            _caller: Address,
             _id: u32,
             _start_index: u32,
             _page_size: u32,
@@ -2613,7 +2615,7 @@ mod tests {
         pub fn get_snapshot_progress(_env: Env, _id: u32) -> (u32, u32) {
             (1, 1)
         }
-        pub fn snapshot_complete(env: Env, _id: u32) {
+        pub fn snapshot_complete(env: Env, _caller: Address, _id: u32) {
             env.storage()
                 .persistent()
                 .set(&symbol_short!("COMPLETE"), &true);

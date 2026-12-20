@@ -25,6 +25,8 @@ pub enum DataKey {
     /// Contract-isolated storage namespace root (#826).
     NamespaceRoot,
     Admin,
+    /// Governance contract allowed to trigger snapshots alongside the admin.
+    GovernanceContract,
     StakingContract,
     DelegationContract,
     Snapshot(u32, Address),   // (snapshot_id, voter)
@@ -61,14 +63,36 @@ impl SnapshotContract {
         Ok(())
     }
 
+    /// Set the governance contract that may trigger snapshots. Admin only.
+    pub fn set_governance_contract(env: Env, governance: Address) -> Result<(), Error> {
+        Self::require_admin(&env)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::GovernanceContract, &governance);
+        env.events().publish(
+            (Symbol::new(&env, "snapshot"), Symbol::new(&env, "gov_set")),
+            governance,
+        );
+        Ok(())
+    }
+
+    /// Return the authorized governance contract, if one is set.
+    pub fn get_governance_contract(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::GovernanceContract)
+    }
+
     /// Records one bounded page of stakers. Pages must be submitted in order.
+    ///
+    /// `caller` must be the admin or the configured governance contract
+    /// (e.g. governance capturing voting power at proposal creation).
     pub fn record_snapshot_page(
         env: Env,
+        caller: Address,
         snapshot_id: u32,
         start_index: u32,
         page_size: u32,
     ) -> Result<(), Error> {
-        Self::require_admin(&env)?;
+        Self::require_snapshot_trigger(&env, &caller)?;
         if page_size == 0 {
             return Err(Error::InvalidPage);
         }
@@ -189,8 +213,10 @@ impl SnapshotContract {
     }
 
     /// Finalizes a fully paged snapshot and captures delegation state.
-    pub fn snapshot_complete(env: Env, snapshot_id: u32) -> Result<(), Error> {
-        Self::require_admin(&env)?;
+    ///
+    /// `caller` must be the admin or the configured governance contract.
+    pub fn snapshot_complete(env: Env, caller: Address, snapshot_id: u32) -> Result<(), Error> {
+        Self::require_snapshot_trigger(&env, &caller)?;
         if env
             .storage()
             .persistent()
@@ -406,6 +432,26 @@ impl SnapshotContract {
         admin.require_auth();
         Ok(())
     }
+
+    /// Authorizes a snapshot trigger: `caller` must sign and be either the
+    /// admin or the governance contract stored under `GovernanceContract`.
+    fn require_snapshot_trigger(env: &Env, caller: &Address) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        caller.require_auth();
+        if *caller == admin {
+            return Ok(());
+        }
+        let governance: Option<Address> =
+            env.storage().persistent().get(&DataKey::GovernanceContract);
+        match governance {
+            Some(gov) if gov == *caller => Ok(()),
+            _ => Err(Error::Unauthorized),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -545,15 +591,33 @@ mod test {
         staker_count: u32,
         page_size: u32,
     ) {
+        let caller = client.env.as_contract(&client.address, || {
+            client
+                .env
+                .storage()
+                .persistent()
+                .get::<_, Address>(&DataKey::Admin)
+                .unwrap()
+        });
+        record_snapshot_in_pages_as(client, &caller, snapshot_id, staker_count, page_size);
+    }
+
+    fn record_snapshot_in_pages_as(
+        client: &SnapshotContractClient,
+        caller: &Address,
+        snapshot_id: u32,
+        staker_count: u32,
+        page_size: u32,
+    ) {
         let mut start_index = 0;
         if staker_count == 0 {
-            client.record_snapshot_page(&snapshot_id, &0, &page_size);
+            client.record_snapshot_page(caller, &snapshot_id, &0, &page_size);
         }
         while start_index < staker_count {
-            client.record_snapshot_page(&snapshot_id, &start_index, &page_size);
+            client.record_snapshot_page(caller, &snapshot_id, &start_index, &page_size);
             start_index = start_index.saturating_add(page_size.min(MAX_PAGE_SIZE));
         }
-        client.snapshot_complete(&snapshot_id);
+        client.snapshot_complete(caller, &snapshot_id);
     }
 
     #[test]
@@ -921,7 +985,8 @@ mod test {
 
         // Contract was never initialized; record_snapshot_page must return
         // Error::NotInitialized (admin lookup fails before any auth check).
-        let res = client.try_record_snapshot_page(&1, &0, &1);
+        let caller = Address::generate(&env);
+        let res = client.try_record_snapshot_page(&caller, &1, &0, &1);
         assert_eq!(res, Err(Ok(Error::NotInitialized)));
     }
 
@@ -938,7 +1003,7 @@ mod test {
         let admin = Address::generate(&env);
         client.initialize(&admin, &staking_id, &delegation_id);
 
-        let res = client.try_record_snapshot_page(&1, &1, &1);
+        let res = client.try_record_snapshot_page(&admin, &1, &1, &1);
         assert_eq!(res, Err(Ok(Error::InvalidPage)));
     }
 
@@ -965,21 +1030,115 @@ mod test {
             staking.set_stake(staker, &((index as i128 + 1) * 100));
         }
 
-        client.record_snapshot_page(&7, &0, &2);
+        client.record_snapshot_page(&admin, &7, &0, &2);
         assert_eq!(client.get_snapshot_progress(&7), (2, 3));
         assert!(!client.is_snapshot_complete(&7));
         assert_eq!(
-            client.try_snapshot_complete(&7),
+            client.try_snapshot_complete(&admin, &7),
             Err(Ok(Error::SnapshotIncomplete))
         );
 
-        client.record_snapshot_page(&7, &2, &2);
-        client.snapshot_complete(&7);
+        client.record_snapshot_page(&admin, &7, &2, &2);
+        client.snapshot_complete(&admin, &7);
         assert!(client.is_snapshot_complete(&7));
         assert_eq!(client.get_snapshot_balance(&7, &stakers[0]), 100);
         assert_eq!(client.get_snapshot_balance(&7, &stakers[1]), 200);
         assert_eq!(client.get_snapshot_balance(&7, &stakers[2]), 300);
         assert_eq!(client.get_total_supply_at(&7), 600);
         assert!(client.verify_snapshot_integrity(&7));
+    }
+
+    // ── #1560: governance-triggered snapshots ──────────────────────────────
+
+    fn setup_with_stakers(
+        env: &Env,
+    ) -> (SnapshotContractClient<'_>, Address, Address, Address) {
+        let snapshot_id = env.register_contract(None, SnapshotContract);
+        let staking_id = env.register_contract(None, MockStaking);
+        let delegation_id = env.register_contract(None, MockDelegation);
+        let client = SnapshotContractClient::new(env, &snapshot_id);
+        let staking = MockStakingClient::new(env, &staking_id);
+        let admin = Address::generate(env);
+        client.initialize(&admin, &staking_id, &delegation_id);
+
+        let voter1 = Address::generate(env);
+        let voter2 = Address::generate(env);
+        staking.set_total_staked(&1000);
+        staking.set_stakers(&Vec::from_array(env, [voter1.clone(), voter2.clone()]));
+        staking.set_stake(&voter1, &400);
+        staking.set_stake(&voter2, &600);
+        (client, admin, voter1, voter2)
+    }
+
+    #[test]
+    fn test_set_governance_contract_by_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _v1, _v2) = setup_with_stakers(&env);
+        assert_eq!(client.get_governance_contract(), None);
+
+        let governance = Address::generate(&env);
+        client.set_governance_contract(&governance);
+        assert_eq!(client.get_governance_contract(), Some(governance));
+    }
+
+    #[test]
+    fn test_governance_triggered_snapshot_succeeds() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, voter1, voter2) = setup_with_stakers(&env);
+        let governance = Address::generate(&env);
+        client.set_governance_contract(&governance);
+
+        record_snapshot_in_pages_as(&client, &governance, 1, 2, 1);
+
+        assert!(client.is_snapshot_complete(&1));
+        assert_eq!(client.get_total_supply_at(&1), 1000);
+        assert_eq!(client.get_voting_power(&1, &voter1), 400);
+        assert_eq!(client.get_voting_power(&1, &voter2), 600);
+    }
+
+    #[test]
+    fn test_admin_can_still_trigger_snapshot_with_governance_set() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, voter1, _v2) = setup_with_stakers(&env);
+        client.set_governance_contract(&Address::generate(&env));
+
+        record_snapshot_in_pages_as(&client, &admin, 1, 2, 1);
+        assert_eq!(client.get_voting_power(&1, &voter1), 400);
+    }
+
+    #[test]
+    fn test_unauthorized_caller_cannot_trigger_snapshot() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, _v1, _v2) = setup_with_stakers(&env);
+        let governance = Address::generate(&env);
+        client.set_governance_contract(&governance);
+
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_record_snapshot_page(&stranger, &1, &0, &1),
+            Err(Ok(Error::Unauthorized))
+        );
+
+        client.record_snapshot_page(&admin, &1, &0, &2);
+        assert_eq!(
+            client.try_snapshot_complete(&stranger, &1),
+            Err(Ok(Error::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn test_governance_rejected_before_it_is_configured() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _v1, _v2) = setup_with_stakers(&env);
+        let governance = Address::generate(&env);
+        assert_eq!(
+            client.try_record_snapshot_page(&governance, &1, &0, &1),
+            Err(Ok(Error::Unauthorized))
+        );
     }
 }
