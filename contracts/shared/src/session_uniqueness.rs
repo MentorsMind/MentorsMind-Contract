@@ -157,6 +157,15 @@ mod tests {
     }
 
     #[test]
+    fn test_used_nonce_rejected_even_when_it_matches() {
+        // Valid, matching nonce that is already marked used must be rejected.
+        assert!(!validate_session_nonce(7, 7, true));
+        assert!(!validate_session_nonce(1, 1, true));
+        // Same nonce when unused is accepted.
+        assert!(validate_session_nonce(7, 7, false));
+    }
+
+    #[test]
     fn test_verify_content_checksum() {
         let env = Env::default();
         let hash1 = env.crypto().sha256(&soroban_sdk::Bytes::from_slice(&env, b"test content 1")).into();
