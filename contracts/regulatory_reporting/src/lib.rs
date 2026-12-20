@@ -39,6 +39,14 @@ pub struct TxRecord {
     pub month: u32,
 }
 
+/// Audit trail for a reviewed report: who reviewed it and when.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewRecord {
+    pub reviewer: Address,
+    pub reviewed_at: u64,
+}
+
 #[contracttype]
 pub enum DataKey {
     /// Contract-isolated storage namespace root (#826).
@@ -51,7 +59,7 @@ pub enum DataKey {
     ReportCount,
     /// Report storage: ReportCount -> ReportTrigger
     Report(u32),
-    /// Reviewed flag: report_id -> bool
+    /// Review record: report_id -> ReviewRecord (absent = not yet reviewed)
     Reviewed(u32),
 }
 
@@ -210,9 +218,6 @@ impl RegulatoryReporting {
             .persistent()
             .set(&DataKey::Report(count), &trigger);
         env.storage().persistent().set(&DataKey::ReportCount, &count);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Reviewed(count), &false);
 
         env.events().publish(
             (symbol_short!("lg_tx"), count),
@@ -273,8 +278,7 @@ impl RegulatoryReporting {
             let reviewed: bool = env
                 .storage()
                 .persistent()
-                .get(&DataKey::Reviewed(id))
-                .unwrap_or(false);
+                .has(&DataKey::Reviewed(id));
             if reviewed {
                 continue;
             }
@@ -312,8 +316,7 @@ impl RegulatoryReporting {
             let reviewed: bool = env
                 .storage()
                 .persistent()
-                .get(&DataKey::Reviewed(i))
-                .unwrap_or(false);
+                .has(&DataKey::Reviewed(i));
             if !reviewed {
                 if let Some(report) = env.storage().persistent().get::<_, ReportTrigger>(&DataKey::Report(i)) {
                     result.push_back(report);
@@ -323,20 +326,35 @@ impl RegulatoryReporting {
         result
     }
 
-    /// Mark a report as reviewed (admin only).
-    pub fn mark_reviewed(env: Env, report_id: u32) {
+    /// Mark a report as reviewed (admin only). Stores who reviewed it and when.
+    pub fn mark_reviewed(env: Env, report_id: u32, reviewer: Address) {
         let admin: Address = env
             .storage()
             .persistent()
             .get(&DataKey::Admin)
             .expect("not initialized");
-        admin.require_auth();
+        reviewer.require_auth();
+        if reviewer != admin {
+            panic!("unauthorized: reviewer must be the admin");
+        }
 
+        let record = ReviewRecord {
+            reviewer: reviewer.clone(),
+            reviewed_at: env.ledger().timestamp(),
+        };
         env.storage()
             .persistent()
-            .set(&DataKey::Reviewed(report_id), &true);
+            .set(&DataKey::Reviewed(report_id), &record);
 
-        env.events().publish((symbol_short!("reviewed"), report_id), report_id);
+        env.events().publish(
+            (symbol_short!("reviewed"), report_id),
+            (reviewer, record.reviewed_at),
+        );
+    }
+
+    /// Review record for a report, or `None` if it has not been reviewed.
+    pub fn get_review(env: Env, report_id: u32) -> Option<ReviewRecord> {
+        env.storage().persistent().get(&DataKey::Reviewed(report_id))
     }
 
     /// Total number of large-transaction reports recorded so far.
@@ -383,8 +401,7 @@ impl RegulatoryReporting {
             let reviewed: bool = env
                 .storage()
                 .persistent()
-                .get(&DataKey::Reviewed(report_id))
-                .unwrap_or(false);
+                .has(&DataKey::Reviewed(report_id));
             if !reviewed {
                 if let Some(report) = env
                     .storage()
@@ -615,7 +632,7 @@ mod test {
         c.record_large_tx(&make_trigger(&env, &addr, 22_000_000i128)); // id=3
 
         // Mark id=2 as reviewed
-        c.mark_reviewed(&2);
+        c.mark_reviewed(&2, &admin);
 
         // All unreviewed: ids 1 and 3
         let page = c.get_unreviewed_reports_page(&0, &10);
@@ -696,5 +713,44 @@ mod test {
         assert_eq!(c.get_large_tx_threshold(), 10_000i128);
         c.record_large_tx(&make_trigger(&env, &addr, 50_000i128));
         assert_eq!(c.get_report_count(), 1u32);
+    }
+
+    // -------------------------------------------------------------------
+    // Reviewer identity (#1551)
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn test_mark_reviewed_stores_reviewer_and_timestamp() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, RegulatoryReporting);
+        let c = RegulatoryReportingClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        c.initialize(&admin, &Address::generate(&env));
+
+        let addr = Address::generate(&env);
+        c.record_large_tx(&make_trigger(&env, &addr, 20_000_000i128));
+        assert_eq!(c.get_review(&1), None);
+
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+        c.mark_reviewed(&1, &admin);
+
+        let review = c.get_review(&1).unwrap();
+        assert_eq!(review.reviewer, admin);
+        assert_eq!(review.reviewed_at, 1_700_000_000u64);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_mark_reviewed_rejects_non_admin_reviewer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, RegulatoryReporting);
+        let c = RegulatoryReportingClient::new(&env, &id);
+        c.initialize(&Address::generate(&env), &Address::generate(&env));
+
+        let addr = Address::generate(&env);
+        c.record_large_tx(&make_trigger(&env, &addr, 20_000_000i128));
+        c.mark_reviewed(&1, &Address::generate(&env));
     }
 }
