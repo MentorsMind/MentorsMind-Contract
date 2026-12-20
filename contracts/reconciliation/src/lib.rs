@@ -34,8 +34,27 @@ pub enum Error {
 // ---------------------------------------------------------------------------
 
 const BPS_DENOM: i128 = 10_000;
-const REFERRAL_REWARD_MENTOR: i128 = 50 * 10_000_000;
-const REFERRAL_REWARD_LEARNER: i128 = 20 * 10_000_000;
+// Defaults only: the live values come from the governance params
+// `key_referral_reward_mentor` / `key_referral_reward_learner`, the same keys
+// the referral contract reads, so the two contracts cannot drift apart.
+const REFERRAL_REWARD_MENTOR: i128 = shared::params::DEFAULT_REFERRAL_REWARD_MENTOR;
+const REFERRAL_REWARD_LEARNER: i128 = shared::params::DEFAULT_REFERRAL_REWARD_LEARNER;
+
+fn referral_reward_mentor(env: &Env) -> i128 {
+    shared::params::get_param(
+        env,
+        &shared::params::key_referral_reward_mentor(),
+        REFERRAL_REWARD_MENTOR,
+    )
+}
+
+fn referral_reward_learner(env: &Env) -> i128 {
+    shared::params::get_param(
+        env,
+        &shared::params::key_referral_reward_learner(),
+        REFERRAL_REWARD_LEARNER,
+    )
+}
 const INSURANCE_YIELD_BPS: i128 = 10;
 
 // ---------------------------------------------------------------------------
@@ -507,6 +526,22 @@ impl ReconciliationEngine {
     /// 2. Referral reward calculation verification
     /// -------------------------------------------------------------------
 
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) -> Result<(), Error> {
+        let admin: Address = env.storage().persistent().get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        admin.require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+        Ok(())
+    }
+
+    /// Governance-only: set the Mentor and Learner referral rewards.
+    pub fn set_referral_rewards(env: Env, caller: Address, mentor: i128, learner: i128) {
+        shared::params::set_param(&env, &caller, &shared::params::key_referral_reward_mentor(), mentor);
+        shared::params::set_param(&env, &caller, &shared::params::key_referral_reward_learner(), learner);
+    }
+
     /// Recompute each referral payout:
     ///   type=Mentor  → base = REFERRAL_REWARD_MENTOR
     ///   type=Learner → base = REFERRAL_REWARD_LEARNER
@@ -533,9 +568,9 @@ impl ReconciliationEngine {
                     LedgerSource::ReferralReward => {
                         // aux_bps == 0 → Learner, aux_bps >= 1 → Mentor (convention).
                         if rec.aux_bps == 0 {
-                            (1u32, REFERRAL_REWARD_LEARNER)
+                            (1u32, referral_reward_learner(&env))
                         } else {
-                            (0u32, REFERRAL_REWARD_MENTOR)
+                            (0u32, referral_reward_mentor(&env))
                         }
                     }
                     LedgerSource::ReferralFeeDist => {

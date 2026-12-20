@@ -26,7 +26,27 @@ use soroban_sdk::{
 /// proposal submitted through the governance timelock. Adjustments should be justified
 /// by network-wide dispute trends, statistical analysis of false positives, and mentor
 /// onboarding volumes to ensure appropriate alert sensitivity.
+///
+/// This value is the *default*: the live threshold is read from the protocol
+/// param `key_dispute_rate_alert_bps` (see `shared::params`) and can be changed
+/// through governance with [`HealthDashboardContract::set_dispute_rate_alert_bps`].
 pub const DISPUTE_RATE_ALERT_BPS: u32 = 2000;
+
+fn dispute_rate_alert_bps(env: &Env) -> u32 {
+    let v = shared::params::get_param(
+        env,
+        &shared::params::key_dispute_rate_alert_bps(),
+        DISPUTE_RATE_ALERT_BPS as i128,
+    );
+    if v < 0 || v > u32::MAX as i128 {
+        DISPUTE_RATE_ALERT_BPS
+    } else {
+        v as u32
+    }
+}
+
+/// Number of most recent resolution durations kept for the rolling average.
+pub const RESOLUTION_HISTORY_LEN: u32 = 100;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,9 +110,15 @@ pub enum DataKey {
     Cache(u32, u32),
     /// Platform-wide dispute aggregate ([`DisputeStats`]).
     DisputeStats,
+    /// Latest computed [`PlatformStats`], always written as one whole struct
+    /// so an indexer can never observe a half-updated snapshot.
+    PlatformStats,
     /// Number of disputes ever opened against a given mentor, used by
     /// [`HealthDashboardContract::get_mentor_dispute_rate`].
     MentorDisputeCount(Address),
+    /// Rolling buffer (last [`RESOLUTION_HISTORY_LEN`]) of dispute resolution
+    /// durations in seconds, used to compute `avg_resolution_time_secs`.
+    ResolutionTimeHistory,
     /// Sequential index of mentor addresses for paginated dispute stats queries.
     MentorIndex(u32),
     /// Total number of unique mentors that have had disputes opened.
@@ -257,6 +283,12 @@ impl HealthDashboardContract {
         env.storage()
             .persistent()
             .set(&cache_key, &(ledger, stats.clone()));
+        // Single atomic write of the full struct, then announce it.
+        env.storage()
+            .persistent()
+            .set(&DataKey::PlatformStats, &stats);
+        env.events()
+            .publish((Symbol::new(&env, "StatsUpdated"),), stats.clone());
 
         env.events().publish(
             (Symbol::new(&env, "stats_refreshed"),),
@@ -264,6 +296,12 @@ impl HealthDashboardContract {
         );
 
         stats
+    }
+
+    /// The most recently computed [`PlatformStats`] snapshot, or `None` if
+    /// statistics have never been computed.
+    pub fn get_stored_platform_stats(env: Env) -> Option<PlatformStats> {
+        env.storage().persistent().get(&DataKey::PlatformStats)
     }
 
     /// Refresh one page of platform statistics. Callers advance `page`
@@ -286,6 +324,33 @@ impl HealthDashboardContract {
             &Symbol::new(&env, "get_version"),
             (contract_name,).into_val(&env),
         )
+    }
+
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        let cfg: Config = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Config)
+            .expect("Not initialized");
+        cfg.admin.require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: set the mentor dispute-rate alert threshold (bps).
+    pub fn set_dispute_rate_alert_bps(env: Env, caller: Address, bps: u32) {
+        shared::params::set_param(
+            &env,
+            &caller,
+            &shared::params::key_dispute_rate_alert_bps(),
+            bps as i128,
+        );
+    }
+
+    /// Current mentor dispute-rate alert threshold (bps).
+    pub fn get_dispute_rate_alert_bps(env: Env) -> u32 {
+        dispute_rate_alert_bps(&env)
     }
 
     /// Record that a dispute was opened for `escrow_id`, called by the
@@ -333,7 +398,7 @@ impl HealthDashboardContract {
         }
 
         let rate_bps = Self::compute_mentor_dispute_rate(&env, &cfg, &escrow.mentor, dispute_count);
-        if rate_bps > DISPUTE_RATE_ALERT_BPS {
+        if rate_bps > dispute_rate_alert_bps(&env) {
             env.events().publish(
                 (Symbol::new(&env, "MentorDisputeRateAlert"), escrow.mentor),
                 (rate_bps, opened_at),
@@ -353,10 +418,6 @@ impl HealthDashboardContract {
         let _ = escrow_id;
         let mut stats = Self::load_dispute_stats(&env);
 
-        let prior_resolved = stats
-            .total_resolved_mentor_favor
-            .saturating_add(stats.total_resolved_learner_favor);
-
         if release_to_mentor {
             stats.total_resolved_mentor_favor = stats.total_resolved_mentor_favor.saturating_add(1);
         } else {
@@ -364,13 +425,26 @@ impl HealthDashboardContract {
                 stats.total_resolved_learner_favor.saturating_add(1);
         }
 
-        // Running average: new_avg = (old_avg * n + sample) / (n + 1)
-        let n = prior_resolved as u64;
-        stats.avg_resolution_time_secs = stats
-            .avg_resolution_time_secs
-            .saturating_mul(n)
-            .saturating_add(resolution_time_secs)
-            / n.saturating_add(1);
+        // Rolling window: keep the last RESOLUTION_HISTORY_LEN durations and
+        // recompute the mean over them, so one extreme dispute ages out.
+        let mut history: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ResolutionTimeHistory)
+            .unwrap_or(Vec::new(&env));
+        history.push_back(resolution_time_secs);
+        while history.len() > RESOLUTION_HISTORY_LEN {
+            history.pop_front();
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ResolutionTimeHistory, &history);
+
+        let mut sum: u64 = 0;
+        for d in history.iter() {
+            sum = sum.saturating_add(d);
+        }
+        stats.avg_resolution_time_secs = sum / (history.len() as u64);
 
         env.storage()
             .persistent()
@@ -1882,5 +1956,91 @@ mod test {
 
         let past_end = client.get_protocol_solvency(&(MAX_PAGE_SIZE + 5), &10);
         assert_eq!(past_end.pending_allocations, 0);
+    }
+
+    // Atomic platform stats (#1545)
+
+    #[test]
+    fn test_platform_stats_written_as_one_struct_with_event() {
+        let (env, dashboard, _) = setup();
+        let client = HealthDashboardContractClient::new(&env, &dashboard);
+        assert_eq!(client.get_stored_platform_stats(), None);
+
+        let stats = client.get_platform_stats(&0, &MAX_PAGE_SIZE);
+
+        // The stored snapshot is the full struct that was returned.
+        assert_eq!(client.get_stored_platform_stats(), Some(stats));
+        let events = env.events().all().filter_by_contract(&dashboard);
+        assert!(!events.events().is_empty(), "expected StatsUpdated event");
+    }
+
+    // Governance-configurable dispute alert threshold (#1546)
+
+    #[contract]
+    pub struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_governance_changes_dispute_rate_alert_threshold() {
+        let (env, dashboard, escrow_id, session_reg) = setup_dispute();
+        let client = HealthDashboardContractClient::new(&env, &dashboard);
+        let escrow_client = MockEscrowDClient::new(&env, &escrow_id);
+        let session_client = MockSessionRegistryDClient::new(&env, &session_reg);
+        let mentor = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let rbac = env.register_contract(None, MockRbac);
+        client.init_protocol_params(&rbac);
+
+        assert_eq!(client.get_dispute_rate_alert_bps(), DISPUTE_RATE_ALERT_BPS);
+
+        // 1 dispute / 10 sessions = 1000 bps: below the default 2000, no alert.
+        session_client.set_session_count(&mentor, &10u32);
+        escrow_client.set_escrow_mentor(&1, &mentor);
+        client.record_dispute_opened(&1, &0u64);
+        assert!(env
+            .events()
+            .all()
+            .filter_by_contract(&dashboard)
+            .events()
+            .is_empty());
+
+        // Governance lowers the threshold to 500 bps; the next dispute
+        // (2 / 10 = 2000 bps) fires the alert.
+        client.set_dispute_rate_alert_bps(&governance, &500u32);
+        assert_eq!(client.get_dispute_rate_alert_bps(), 500);
+        escrow_client.set_escrow_mentor(&2, &mentor);
+        client.record_dispute_opened(&2, &0u64);
+        assert!(!env
+            .events()
+            .all()
+            .filter_by_contract(&dashboard)
+            .events()
+            .is_empty());
+    }
+
+    // Rolling-window average resolution time (#1547)
+
+    #[test]
+    fn test_avg_resolution_time_outlier_rolls_out_of_window() {
+        let (env, dashboard, _escrow_id, _session_reg) = setup_dispute();
+        let client = HealthDashboardContractClient::new(&env, &dashboard);
+
+        // One very long dispute followed by one normal one.
+        client.record_resolution(&1, &true, &1_000_000u64);
+        client.record_resolution(&2, &true, &100u64);
+        assert_eq!(client.get_dispute_stats().avg_resolution_time_secs, 500_050);
+
+        // After RESOLUTION_HISTORY_LEN more normal resolutions the outlier has
+        // left the window and no longer distorts the average.
+        for i in 0..RESOLUTION_HISTORY_LEN {
+            client.record_resolution(&(10 + i as u64), &true, &100u64);
+        }
+        assert_eq!(client.get_dispute_stats().avg_resolution_time_secs, 100);
     }
 }

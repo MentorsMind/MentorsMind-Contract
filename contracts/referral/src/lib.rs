@@ -93,8 +93,19 @@ pub enum DataKey {
     VelocityWindowResetAt(Address),
 }
 
-const REWARD_MENTOR: i128 = 50 * 10_000_000; // 50 MNT (7 decimals)
-const REWARD_LEARNER: i128 = 20 * 10_000_000; // 20 MNT (7 decimals)
+// Defaults only: the live values are the governance params
+// `key_referral_reward_mentor` / `key_referral_reward_learner`, read through
+// `reward_mentor` / `reward_learner` so reconciliation shares the same source.
+const REWARD_MENTOR: i128 = shared::params::DEFAULT_REFERRAL_REWARD_MENTOR; // 50 MNT (7 decimals)
+const REWARD_LEARNER: i128 = shared::params::DEFAULT_REFERRAL_REWARD_LEARNER; // 20 MNT (7 decimals)
+
+fn reward_mentor(env: &Env) -> i128 {
+    shared::params::get_param(env, &shared::params::key_referral_reward_mentor(), REWARD_MENTOR)
+}
+
+fn reward_learner(env: &Env) -> i128 {
+    shared::params::get_param(env, &shared::params::key_referral_reward_learner(), REWARD_LEARNER)
+}
 const BONUS_MNT: i128 = 100 * 10_000_000; // 100 MNT per top referrer bonus
 const LEADERBOARD_EPOCH_SECS: u64 = 30 * 24 * 3600; // 30 days
 const MAX_MULTIPLIER: u32 = 10;
@@ -225,6 +236,24 @@ impl ReferralContract {
 
     pub fn get_admin(env: Env) -> Address {
         Self::admin(&env)
+    }
+
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        Self::admin(&env).require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: set the Mentor and Learner referral rewards.
+    pub fn set_referral_rewards(env: Env, caller: Address, mentor: i128, learner: i128) {
+        shared::params::set_param(&env, &caller, &shared::params::key_referral_reward_mentor(), mentor);
+        shared::params::set_param(&env, &caller, &shared::params::key_referral_reward_learner(), learner);
+    }
+
+    /// Current (Mentor, Learner) referral rewards.
+    pub fn get_referral_rewards(env: Env) -> (i128, i128) {
+        (reward_mentor(&env), reward_learner(&env))
     }
 
     /// Set or update the pause guardian contract address (admin only).
@@ -361,8 +390,8 @@ impl ReferralContract {
             .set(&DataKey::Referral(referee.clone()), &info);
 
         let reward = match info.referee_type {
-            RefereeType::Mentor => REWARD_MENTOR,
-            RefereeType::Learner => REWARD_LEARNER,
+            RefereeType::Mentor => reward_mentor(&env),
+            RefereeType::Learner => reward_learner(&env),
         };
 
         let mut pending: i128 = env
@@ -1690,5 +1719,36 @@ mod test {
 
         // Attempt to claim before window resets - should panic
         f.client().claim_reward(&referrer);
+    }
+
+    #[contract]
+    pub struct MockRbacRef;
+
+    #[contractimpl]
+    impl MockRbacRef {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_governance_updated_reward_changes_fulfilled_referral() {
+        let f = TestFixture::setup();
+        let rbac = f.env.register_contract(None, MockRbacRef);
+        f.client().init_protocol_params(&rbac);
+        assert_eq!(f.client().get_referral_rewards(), (REWARD_MENTOR, REWARD_LEARNER));
+
+        let governance = Address::generate(&f.env);
+        f.client().set_referral_rewards(&governance, &(10 * 10_000_000), &(5 * 10_000_000));
+        assert_eq!(
+            f.client().get_referral_rewards(),
+            (10 * 10_000_000, 5 * 10_000_000)
+        );
+
+        let referrer = Address::generate(&f.env);
+        let referee = Address::generate(&f.env);
+        f.client().register_referral(&referrer, &referee, &true);
+        f.client().fulfill_referral(&referee);
+        assert_eq!(f.client().get_pending_rewards(&referrer), 10 * 10_000_000);
     }
 }
