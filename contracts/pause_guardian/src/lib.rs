@@ -6,9 +6,17 @@ use soroban_sdk::{
 
 const PAUSED: Symbol = symbol_short!("PAUSED");
 const ADMIN: Symbol = symbol_short!("ADMIN");
-/// Number of consecutive failures required to trip the circuit breaker.
+/// Default number of consecutive failures required to trip the circuit
+/// breaker. Used whenever no admin-configured threshold has been stored.
 const CIRCUIT_THRESHOLD: u32 = 3;
 const FAILURES: Symbol = symbol_short!("FAILURES");
+
+/// Instance-storage key prefix for the configurable circuit-breaker threshold.
+///
+/// Stored as `(CB_THRESH, yield_contract)` when a yield contract is
+/// registered, so each registration carries its own failure tolerance, and
+/// as the bare `CB_THRESH` key as a guardian-wide fallback otherwise.
+const CB_THRESH: Symbol = symbol_short!("CB_THRESH");
 
 // ─── Yield contract health ────────────────────────────────────────────────────
 
@@ -20,6 +28,13 @@ const HEALTH_TS: Symbol = symbol_short!("HEALTH_TS");
 
 /// Key for whether the yield contract interface has been validated.
 const IFACE_VALID: Symbol = symbol_short!("IFACE_OK");
+
+/// Ledger sequence of the last executed health check. Guards against two
+/// invocations in the same ledger both passing the interval check.
+const HEALTH_SEQ: Symbol = symbol_short!("HEALTH_SQ");
+
+/// Instance-level lock held while a health check is executing.
+const HEALTH_LOCK: Symbol = symbol_short!("HEALTH_LK");
 
 /// Minimum seconds between on-chain health checks to avoid excessive calls.
 const HEALTH_CHECK_INTERVAL: u64 = 300; // 5 minutes
@@ -38,6 +53,9 @@ pub struct YieldHealth {
     pub interface_validated: bool,
     /// Ledger timestamp of last successful health check (0 if never checked).
     pub last_checked_at: u64,
+    /// True when this invocation actually ran the health check; false when it
+    /// was skipped by the interval / same-ledger guard.
+    pub check_executed: bool,
 }
 
 #[contractevent]
@@ -136,16 +154,46 @@ impl PauseGuardian {
 
     // ─── Circuit breaker ──────────────────────────────────────────────────
 
+    /// Set the circuit-breaker failure threshold. Admin only.
+    ///
+    /// When a yield contract is registered the threshold is stored against
+    /// that registration; otherwise it becomes the guardian-wide default.
+    /// Panics if `threshold` is zero (the breaker would trip on no failures).
+    pub fn set_circuit_threshold(env: Env, threshold: u32) {
+        let admin: Address = env.storage().instance().get(&ADMIN).expect("not initialized");
+        admin.require_auth();
+        if threshold == 0 {
+            panic!("threshold must be positive");
+        }
+        let yield_contract: Option<Address> = env.storage().instance().get(&YIELD_CONTRACT);
+        match yield_contract {
+            Some(addr) => env.storage().instance().set(&(CB_THRESH, addr), &threshold),
+            None => env.storage().instance().set(&CB_THRESH, &threshold),
+        }
+        env.events().publish(
+            (symbol_short!("guardian"), symbol_short!("cb_thresh")),
+            threshold,
+        );
+    }
+
+    /// Return the circuit-breaker threshold in effect.
+    ///
+    /// Resolution order: the threshold stored for the registered yield
+    /// contract, then the guardian-wide threshold, then `CIRCUIT_THRESHOLD`.
+    pub fn circuit_threshold(env: Env) -> u32 {
+        Self::threshold(&env)
+    }
+
     /// Record a yield/external contract failure.
     ///
-    /// Automatically trips the circuit breaker (pauses) after
-    /// `CIRCUIT_THRESHOLD` consecutive failures. Emits a `cb_tripped` event
-    /// when the threshold is first crossed.
+    /// Automatically trips the circuit breaker (pauses) after the configured
+    /// number of consecutive failures (see `circuit_threshold`). Emits a
+    /// `cb_tripped` event when the threshold is first crossed.
     pub fn record_failure(env: Env) {
         let count: u32 = env.storage().instance().get(&FAILURES).unwrap_or(0);
         let next = count.saturating_add(1);
         env.storage().instance().set(&FAILURES, &next);
-        if next >= CIRCUIT_THRESHOLD {
+        if next >= Self::threshold(&env) {
             let was_paused: bool = env.storage().instance().get(&PAUSED).unwrap_or(false);
             env.storage().instance().set(&PAUSED, &true);
             if !was_paused {
@@ -234,16 +282,41 @@ impl PauseGuardian {
     /// Records the current timestamp and returns a `YieldHealth` snapshot.
     /// Rate-limited to one call per `HEALTH_CHECK_INTERVAL` seconds; subsequent
     /// calls within the window are no-ops (still return the current status).
+    ///
+    /// The guard is enforced atomically:
+    /// - an instance-level lock rejects any re-entrant call while a check is
+    ///   executing;
+    /// - at most one check runs per ledger sequence, even if the interval has
+    ///   elapsed;
+    /// - `HEALTH_TS` / `HEALTH_SEQ` are written at the *start* of the check,
+    ///   before any other work, so a second call can never observe the stale
+    ///   timestamp and run the check a second time.
     pub fn check_yield_health(env: Env) -> YieldHealth {
-        let now = env.ledger().timestamp();
-        let last: u64 = env.storage().instance().get(&HEALTH_TS).unwrap_or(0);
+        if env.storage().instance().get(&HEALTH_LOCK).unwrap_or(false) {
+            panic!("health check in progress");
+        }
 
-        if now.saturating_sub(last) >= HEALTH_CHECK_INTERVAL {
+        let now = env.ledger().timestamp();
+        let seq = env.ledger().sequence();
+        let last: u64 = env.storage().instance().get(&HEALTH_TS).unwrap_or(0);
+        let last_seq: Option<u32> = env.storage().instance().get(&HEALTH_SEQ);
+
+        let interval_elapsed = last == 0 || now.saturating_sub(last) >= HEALTH_CHECK_INTERVAL;
+        let same_ledger = last_seq == Some(seq);
+        let execute = interval_elapsed && !same_ledger;
+
+        if execute {
+            // Claim this check before doing anything else.
+            env.storage().instance().set(&HEALTH_LOCK, &true);
             env.storage().instance().set(&HEALTH_TS, &now);
+            env.storage().instance().set(&HEALTH_SEQ, &seq);
+
             env.events().publish(
                 (symbol_short!("guardian"), symbol_short!("health")),
                 now,
             );
+
+            env.storage().instance().set(&HEALTH_LOCK, &false);
         }
 
         let failures: u32 = env.storage().instance().get(&FAILURES).unwrap_or(0);
@@ -253,9 +326,10 @@ impl PauseGuardian {
         YieldHealth {
             operational: !paused,
             failure_count: failures,
-            threshold: CIRCUIT_THRESHOLD,
+            threshold: Self::threshold(&env),
             interface_validated: validated,
             last_checked_at: env.storage().instance().get(&HEALTH_TS).unwrap_or(0),
+            check_executed: execute,
         }
     }
 
@@ -286,7 +360,7 @@ impl PauseGuardian {
 
         // System is healthy when: not paused, failures below threshold, and
         // yield interface has been validated.
-        !paused && failures < CIRCUIT_THRESHOLD && validated
+        !paused && failures < Self::threshold(&env) && validated
     }
 
     /// Detect whether a service disruption is occurring by analyzing
@@ -297,7 +371,7 @@ impl PauseGuardian {
 
         // Disruption detected when circuit is tripped or failures are
         // approaching the threshold.
-        paused || failures >= CIRCUIT_THRESHOLD.saturating_sub(1)
+        paused || failures >= Self::threshold(&env).saturating_sub(1)
     }
 
     /// Activate additional protections by engaging the circuit breaker
@@ -312,6 +386,21 @@ impl PauseGuardian {
             );
         }
     }
+
+    // ─── Internal helpers ─────────────────────────────────────────────────
+
+    fn threshold(env: &Env) -> u32 {
+        let yield_contract: Option<Address> = env.storage().instance().get(&YIELD_CONTRACT);
+        if let Some(addr) = yield_contract {
+            if let Some(t) = env.storage().instance().get::<_, u32>(&(CB_THRESH, addr)) {
+                return t;
+            }
+        }
+        env.storage()
+            .instance()
+            .get(&CB_THRESH)
+            .unwrap_or(CIRCUIT_THRESHOLD)
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -319,7 +408,10 @@ impl PauseGuardian {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Env};
+    use soroban_sdk::{
+        testutils::{Address as _, Events, Ledger},
+        Env,
+    };
 
     fn setup() -> (Env, soroban_sdk::Address, PauseGuardianClient) {
         let env = Env::default();
@@ -508,7 +600,7 @@ mod tests {
         let (env, _admin, client) = setup();
         let yield_addr = Address::generate(&env);
         client.set_yield_contract(&yield_addr);
-        client.validate_yield_interface(&yield_addr);
+        client.validate_yield_interface();
         // Now: not paused, 0 failures, validated = true
         assert!(client.monitor_system_health());
     }
@@ -533,5 +625,167 @@ mod tests {
         assert!(!client.is_paused());
         client.activate_protections();
         assert!(client.is_paused());
+    }
+
+    // ── #1555: configurable circuit threshold ──────────────────────────────
+
+    #[test]
+    fn test_default_circuit_threshold_is_three() {
+        let (_env, _admin, client) = setup();
+        assert_eq!(client.circuit_threshold(), CIRCUIT_THRESHOLD);
+        assert_eq!(client.circuit_threshold(), 3);
+    }
+
+    #[test]
+    fn test_raised_threshold_delays_circuit_trip() {
+        let (_env, _admin, client) = setup();
+        client.set_circuit_threshold(&5);
+        assert_eq!(client.circuit_threshold(), 5);
+        for _ in 0..4 {
+            client.record_failure();
+        }
+        assert!(!client.is_paused());
+        client.record_failure();
+        assert!(client.is_paused());
+        assert_eq!(client.failure_count(), 5);
+    }
+
+    #[test]
+    fn test_lowered_threshold_trips_sooner() {
+        let (_env, _admin, client) = setup();
+        client.set_circuit_threshold(&1);
+        client.record_failure();
+        assert!(client.is_paused());
+        assert_eq!(client.check_yield_health().threshold, 1);
+    }
+
+    #[test]
+    fn test_threshold_is_stored_per_yield_registration() {
+        let (env, _admin, client) = setup();
+        let yield_a = Address::generate(&env);
+        let yield_b = Address::generate(&env);
+
+        client.set_yield_contract(&yield_a);
+        client.set_circuit_threshold(&7);
+        assert_eq!(client.circuit_threshold(), 7);
+
+        // A new registration falls back to the default until configured.
+        client.set_yield_contract(&yield_b);
+        assert_eq!(client.circuit_threshold(), CIRCUIT_THRESHOLD);
+        client.set_circuit_threshold(&2);
+        assert_eq!(client.circuit_threshold(), 2);
+
+        // Switching back restores the first registration's threshold.
+        client.set_yield_contract(&yield_a);
+        assert_eq!(client.circuit_threshold(), 7);
+    }
+
+    #[test]
+    fn test_threshold_affects_monitoring_and_disruption() {
+        let (env, _admin, client) = setup();
+        let yield_addr = Address::generate(&env);
+        client.set_yield_contract(&yield_addr);
+        client.validate_yield_interface();
+        client.set_circuit_threshold(&10);
+        for _ in 0..8 {
+            client.record_failure();
+        }
+        assert!(client.monitor_system_health());
+        assert!(!client.detect_service_disruption());
+        client.record_failure(); // 9 = threshold - 1
+        assert!(client.detect_service_disruption());
+    }
+
+    #[test]
+    #[should_panic(expected = "threshold must be positive")]
+    fn test_zero_threshold_rejected() {
+        let (_env, _admin, client) = setup();
+        client.set_circuit_threshold(&0);
+    }
+
+    // ── #1554: atomic health-check interval guard ──────────────────────────
+
+    fn health_events(env: &Env) -> u32 {
+        let mut n = 0u32;
+        for (_, topics, _) in env.events().all().iter() {
+            if topics.len() == 2 {
+                let action: Result<Symbol, _> =
+                    soroban_sdk::TryFromVal::try_from_val(env, &topics.get(1).unwrap());
+                if action == Ok(symbol_short!("health")) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn test_concurrent_health_checks_in_same_ledger_execute_once() {
+        let (env, _admin, client) = setup();
+        env.ledger().with_mut(|li| {
+            li.timestamp = 10_000;
+            li.sequence_number = 42;
+        });
+
+        let first = client.check_yield_health();
+        assert!(first.check_executed);
+        assert_eq!(first.last_checked_at, 10_000);
+        assert_eq!(health_events(&env), 1);
+
+        // Second call in the same ledger sequence must be a no-op.
+        let second = client.check_yield_health();
+        assert!(!second.check_executed);
+        assert_eq!(second.last_checked_at, 10_000);
+        assert_eq!(health_events(&env), 0);
+    }
+
+    #[test]
+    fn test_same_ledger_guard_holds_even_if_interval_elapsed() {
+        let (env, _admin, client) = setup();
+        env.ledger().with_mut(|li| {
+            li.timestamp = 10_000;
+            li.sequence_number = 42;
+        });
+        assert!(client.check_yield_health().check_executed);
+
+        // Timestamp moves past the interval but ledger sequence is unchanged.
+        env.ledger().with_mut(|li| li.timestamp = 10_000 + HEALTH_CHECK_INTERVAL);
+        assert!(!client.check_yield_health().check_executed);
+    }
+
+    #[test]
+    fn test_health_check_runs_again_after_interval_and_new_ledger() {
+        let (env, _admin, client) = setup();
+        env.ledger().with_mut(|li| {
+            li.timestamp = 10_000;
+            li.sequence_number = 42;
+        });
+        assert!(client.check_yield_health().check_executed);
+
+        // New ledger but within the interval → skipped.
+        env.ledger().with_mut(|li| {
+            li.timestamp = 10_000 + HEALTH_CHECK_INTERVAL - 1;
+            li.sequence_number = 43;
+        });
+        assert!(!client.check_yield_health().check_executed);
+
+        // New ledger and interval elapsed → executes and updates HEALTH_TS.
+        env.ledger().with_mut(|li| {
+            li.timestamp = 10_000 + HEALTH_CHECK_INTERVAL;
+            li.sequence_number = 44;
+        });
+        let health = client.check_yield_health();
+        assert!(health.check_executed);
+        assert_eq!(health.last_checked_at, 10_000 + HEALTH_CHECK_INTERVAL);
+    }
+
+    #[test]
+    #[should_panic(expected = "health check in progress")]
+    fn test_health_check_rejects_call_while_locked() {
+        let (env, _admin, client) = setup();
+        env.as_contract(&client.address, || {
+            env.storage().instance().set(&HEALTH_LOCK, &true);
+        });
+        client.check_yield_health();
     }
 }

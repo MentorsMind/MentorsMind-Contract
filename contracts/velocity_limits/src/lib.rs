@@ -6,7 +6,6 @@ use soroban_sdk::{
 
 const DAY_SECS: u64 = 86_400;
 const MONTH_SECS: u64 = 30 * DAY_SECS;
-const UNLIMITED: i128 = i128::MAX;
 
 use shared::params::{get_param, key_hold_duration_secs, DEFAULT_HOLD_DURATION_SECS};
 
@@ -39,10 +38,25 @@ pub enum LimitTier {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Velocity limits for a tier. `None` means the limit is unlimited: the
+/// check is skipped entirely and no arithmetic is performed against it.
 pub struct LimitConfig {
-    pub per_tx_limit: i128,
-    pub daily_limit: i128,
-    pub monthly_limit: i128,
+    pub per_tx_limit: Option<i128>,
+    pub daily_limit: Option<i128>,
+    pub monthly_limit: Option<i128>,
+}
+
+/// True when `used + amount` would exceed `limit`. Unlimited (`None`) limits
+/// are never exceeded and never take part in arithmetic. A sum that would
+/// overflow `i128` necessarily exceeds any finite limit.
+fn exceeds(limit: Option<i128>, used: i128, amount: i128) -> bool {
+    match limit {
+        None => false,
+        Some(limit) => match used.checked_add(amount) {
+            Some(total) => total > limit,
+            None => true,
+        },
+    }
 }
 
 #[contracttype]
@@ -156,7 +170,7 @@ impl VelocityLimitsContract {
         let (mut txs, daily_used, monthly_used) = Self::load_usage(&env, &user, now);
         let config = Self::limit_config_for(&env, &user);
 
-        if amount_usd > config.per_tx_limit {
+        if exceeds(config.per_tx_limit, 0, amount_usd) {
             // Per-transaction cap breach is treated as suspicious activity and auto-holds user.
             env.storage().persistent().set(
                 &DataKey::UserOnHold(user.clone()),
@@ -172,7 +186,7 @@ impl VelocityLimitsContract {
             return false;
         }
 
-        if daily_used.saturating_add(amount_usd) > config.daily_limit {
+        if exceeds(config.daily_limit, daily_used, amount_usd) {
             env.events().publish(
                 (Symbol::new(&env, "limit_exceeded"), user.clone()),
                 (symbol_short!("daily"), amount_usd),
@@ -180,7 +194,7 @@ impl VelocityLimitsContract {
             return false;
         }
 
-        if monthly_used.saturating_add(amount_usd) > config.monthly_limit {
+        if exceeds(config.monthly_limit, monthly_used, amount_usd) {
             env.events().publish(
                 (Symbol::new(&env, "limit_exceeded"), user.clone()),
                 (symbol_short!("monthly"), amount_usd),
@@ -277,19 +291,19 @@ impl VelocityLimitsContract {
     fn limit_config_for(env: &Env, user: &Address) -> LimitConfig {
         match Self::tier_for_kyc(Self::kyc_level_for(env, user)) {
             LimitTier::Basic => LimitConfig {
-                per_tx_limit: 500,
-                daily_limit: 1_000,
-                monthly_limit: 30_000,
+                per_tx_limit: Some(500),
+                daily_limit: Some(1_000),
+                monthly_limit: Some(30_000),
             },
             LimitTier::Enhanced => LimitConfig {
-                per_tx_limit: 5_000,
-                daily_limit: 10_000,
-                monthly_limit: 300_000,
+                per_tx_limit: Some(5_000),
+                daily_limit: Some(10_000),
+                monthly_limit: Some(300_000),
             },
             LimitTier::Institutional => LimitConfig {
-                per_tx_limit: UNLIMITED,
-                daily_limit: UNLIMITED,
-                monthly_limit: UNLIMITED,
+                per_tx_limit: None,
+                daily_limit: None,
+                monthly_limit: None,
             },
         }
     }
@@ -551,5 +565,55 @@ mod tests {
         f.velocity().clear_hold(&f.user);
         assert!(!f.velocity().is_on_hold(&f.user));
         assert_eq!(f.velocity().get_hold(&f.user), None);
+    }
+
+    // ── #1553: unlimited tier must not overflow ────────────────────────────
+
+    #[test]
+    fn test_institutional_user_can_transact_max_amount_without_panic() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        f.kyc().set_level(&f.user, &KycLevel::Institutional);
+        assert_eq!(f.velocity().get_tier(&f.user), LimitTier::Institutional);
+
+        assert!(f.velocity().check_and_record(&f.user, &i128::MAX));
+        // Usage is already i128::MAX; further transfers must still succeed
+        // because no arithmetic is performed against an unlimited limit.
+        assert!(f.velocity().check_and_record(&f.user, &i128::MAX));
+        assert!(f.velocity().check_and_record(&f.user, &1));
+        assert!(!f.velocity().is_on_hold(&f.user));
+    }
+
+    #[test]
+    fn test_institutional_user_large_repeated_transfers() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        f.kyc().set_level(&f.user, &KycLevel::Institutional);
+
+        let big = i128::MAX / 2;
+        for _ in 0..4 {
+            assert!(f.velocity().check_and_record(&f.user, &big));
+        }
+    }
+
+    #[test]
+    fn test_limited_tier_overflowing_sum_is_rejected_not_panicking() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        f.kyc().set_level(&f.user, &KycLevel::Institutional);
+        assert!(f.velocity().check_and_record(&f.user, &i128::MAX));
+
+        // Downgrade: usage near i128::MAX + any amount would overflow; the
+        // limit check must reject cleanly instead of panicking.
+        f.kyc().set_level(&f.user, &KycLevel::Enhanced);
+        assert!(!f.velocity().check_and_record(&f.user, &100));
+    }
+
+    #[test]
+    fn test_exceeds_helper() {
+        assert!(!exceeds(None, i128::MAX, i128::MAX));
+        assert!(exceeds(Some(100), i128::MAX, 1));
+        assert!(exceeds(Some(100), 50, 51));
+        assert!(!exceeds(Some(100), 50, 50));
     }
 }
