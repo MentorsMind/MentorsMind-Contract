@@ -84,6 +84,12 @@ pub fn key_sub_expiry_grace() -> Symbol { symbol_short!("SUB_EXP") }
 /// System load level above which dynamic fees surge (#1566).
 /// Default: 1000 (load units). Above twice this value, fees hit the maximum.
 pub fn key_high_load_threshold() -> Symbol { symbol_short!("HI_LOAD") }
+/// Transaction count above which `detect_fee_gaming` flags a user (governance-tunable).
+/// Default: `DEFAULT_FEE_GAMING_MAX_TRANSACTIONS` (20).
+pub fn key_fee_gaming_max_transactions() -> Symbol { symbol_short!("FG_MAX_TX") }
+/// Total volume below which `detect_fee_gaming` flags a user (governance-tunable).
+/// Default: `DEFAULT_FEE_GAMING_MIN_VOLUME` (500_000).
+pub fn key_fee_gaming_min_volume() -> Symbol { symbol_short!("FG_MIN_VL") }
 
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
@@ -99,6 +105,8 @@ pub const DEFAULT_TIER_SILVER: i128       = 500;
 pub const DEFAULT_TIER_GOLD: i128         = 2_000;
 pub const DEFAULT_SUB_EXPIRY_GRACE: i128  = 7 * 24 * 60 * 60; // 7 days in seconds
 pub const DEFAULT_HIGH_LOAD_THRESHOLD: i128 = 1_000;
+pub const DEFAULT_FEE_GAMING_MAX_TRANSACTIONS: i128 = 20;
+pub const DEFAULT_FEE_GAMING_MIN_VOLUME: i128 = 500_000;
 
 // ---------------------------------------------------------------------------
 // RBAC role name used to gate set_param
