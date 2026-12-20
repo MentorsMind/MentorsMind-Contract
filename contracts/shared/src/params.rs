@@ -105,6 +105,11 @@ pub fn key_hold_duration_secs() -> Symbol { symbol_short!("HOLD_SECS") }
 /// Default: `DEFAULT_VERIFICATION_GRACE_PERIOD_SECS` (604_800 = 7 days).
 pub fn key_verification_grace_period_secs() -> Symbol { symbol_short!("VRF_GRACE") }
 
+/// Minimum number of ledgers a liquidity provider must hold a deposit before
+/// it may be withdrawn (lending pool anti-yield-sniping lock-up, #1625).
+/// Default: `DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS` (17_280 ≈ 1 day at 5s/ledger).
+pub fn key_min_deposit_lock_ledgers() -> Symbol { symbol_short!("MIN_LOCK") }
+
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
 // ---------------------------------------------------------------------------
@@ -124,6 +129,9 @@ pub const DEFAULT_FEE_GAMING_MIN_VOLUME: i128 = 500_000;
 pub const DEFAULT_HOLD_DURATION_SECS: i128 = 24 * 60 * 60; // 24 hours
 pub const DEFAULT_LARGE_TX_THRESHOLD_USD: i128 = 10_000_000; // 10,000 USD at 3 decimals
 pub const DEFAULT_VERIFICATION_GRACE_PERIOD_SECS: i128 = 7 * 24 * 60 * 60; // 7 days
+/// Minimum ledgers between a lender's deposit and its withdrawal
+/// (lending pool lock-up).  Default: 17_280 ≈ 1 day at 5s/ledger.
+pub const DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS: i128 = 17_280;
 
 // ---------------------------------------------------------------------------
 // RBAC role name used to gate set_param
