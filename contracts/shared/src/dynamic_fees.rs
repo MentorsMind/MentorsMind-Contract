@@ -1,3 +1,4 @@
+use crate::params::{get_param, key_high_load_threshold, DEFAULT_HIGH_LOAD_THRESHOLD};
 use soroban_sdk::{contracterror, contracttype, Env};
 
 // ---------------------------------------------------------------------------
@@ -49,18 +50,23 @@ pub enum FeeDataKey {
 // ---------------------------------------------------------------------------
 
 pub fn calculate_dynamic_fee(
-    _env: &Env,
+    env: &Env,
     system_load: u32,
     reputation_score: u32, // 0-100
 ) -> DynamicFeeResult {
     let mut fee = BASE_FEE_BPS;
 
+    // Governance-configurable surge threshold (#1566), falling back to the
+    // compile-time default when no value has been stored.
+    let threshold = get_param(env, &key_high_load_threshold(), DEFAULT_HIGH_LOAD_THRESHOLD);
+    let load = system_load as i128;
+
     // Surge pricing based on system load
     let mut is_emergency = false;
-    if system_load > HIGH_LOAD_THRESHOLD * 2 {
+    if load > threshold.saturating_mul(2) {
         fee = MAX_FEE_BPS;
         is_emergency = true;
-    } else if system_load > HIGH_LOAD_THRESHOLD {
+    } else if load > threshold {
         fee += 300; // Add 3% surge
     }
 
@@ -204,5 +210,29 @@ mod tests {
         let result = adjust_fee(&env, HIGH_LOAD_THRESHOLD * 2 + 1, 0).unwrap();
         assert_eq!(result.fee_bps, MAX_FEE_BPS);
         assert_eq!(last_fee_adjusted_at(&env), Some(1_000 + MIN_FEE_ADJUSTMENT_INTERVAL_SECS));
+    }
+}
+
+#[cfg(test)]
+mod threshold_param_tests {
+    use super::*;
+    use crate::params::{key_high_load_threshold, ParamKey};
+
+    #[test]
+    fn test_governed_threshold_changes_surge_pricing() {
+        let env = Env::default();
+        // Load 1500 surges with the default threshold of 1000.
+        assert_eq!(calculate_dynamic_fee(&env, 1500, 0).fee_bps, 500);
+
+        // Raising the governed threshold to 2000 removes the surge.
+        env.storage()
+            .persistent()
+            .set(&ParamKey::Param(key_high_load_threshold()), &2000i128);
+        let result = calculate_dynamic_fee(&env, 1500, 0);
+        assert_eq!(result.fee_bps, BASE_FEE_BPS);
+        assert_eq!(result.is_emergency, false);
+
+        // Emergency boundary follows the governed value (2 * 2000 = 4000).
+        assert_eq!(calculate_dynamic_fee(&env, 4001, 0).fee_bps, MAX_FEE_BPS);
     }
 }
