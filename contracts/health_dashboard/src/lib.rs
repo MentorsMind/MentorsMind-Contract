@@ -26,7 +26,24 @@ use soroban_sdk::{
 /// proposal submitted through the governance timelock. Adjustments should be justified
 /// by network-wide dispute trends, statistical analysis of false positives, and mentor
 /// onboarding volumes to ensure appropriate alert sensitivity.
+///
+/// This value is the *default*: the live threshold is read from the protocol
+/// param `key_dispute_rate_alert_bps` (see `shared::params`) and can be changed
+/// through governance with [`HealthDashboardContract::set_dispute_rate_alert_bps`].
 pub const DISPUTE_RATE_ALERT_BPS: u32 = 2000;
+
+fn dispute_rate_alert_bps(env: &Env) -> u32 {
+    let v = shared::params::get_param(
+        env,
+        &shared::params::key_dispute_rate_alert_bps(),
+        DISPUTE_RATE_ALERT_BPS as i128,
+    );
+    if v < 0 || v > u32::MAX as i128 {
+        DISPUTE_RATE_ALERT_BPS
+    } else {
+        v as u32
+    }
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -303,6 +320,33 @@ impl HealthDashboardContract {
         )
     }
 
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        let cfg: Config = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Config)
+            .expect("Not initialized");
+        cfg.admin.require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: set the mentor dispute-rate alert threshold (bps).
+    pub fn set_dispute_rate_alert_bps(env: Env, caller: Address, bps: u32) {
+        shared::params::set_param(
+            &env,
+            &caller,
+            &shared::params::key_dispute_rate_alert_bps(),
+            bps as i128,
+        );
+    }
+
+    /// Current mentor dispute-rate alert threshold (bps).
+    pub fn get_dispute_rate_alert_bps(env: Env) -> u32 {
+        dispute_rate_alert_bps(&env)
+    }
+
     /// Record that a dispute was opened for `escrow_id`, called by the
     /// dispute-evidence contract. Looks up the escrow's mentor to bump their
     /// dispute count and, if their dispute rate now exceeds
@@ -348,7 +392,7 @@ impl HealthDashboardContract {
         }
 
         let rate_bps = Self::compute_mentor_dispute_rate(&env, &cfg, &escrow.mentor, dispute_count);
-        if rate_bps > DISPUTE_RATE_ALERT_BPS {
+        if rate_bps > dispute_rate_alert_bps(&env) {
             env.events().publish(
                 (Symbol::new(&env, "MentorDisputeRateAlert"), escrow.mentor),
                 (rate_bps, opened_at),
@@ -1913,5 +1957,55 @@ mod test {
         assert_eq!(client.get_stored_platform_stats(), Some(stats));
         let events = env.events().all().filter_by_contract(&dashboard);
         assert!(!events.events().is_empty(), "expected StatsUpdated event");
+    }
+
+    // Governance-configurable dispute alert threshold (#1546)
+
+    #[contract]
+    pub struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_governance_changes_dispute_rate_alert_threshold() {
+        let (env, dashboard, escrow_id, session_reg) = setup_dispute();
+        let client = HealthDashboardContractClient::new(&env, &dashboard);
+        let escrow_client = MockEscrowDClient::new(&env, &escrow_id);
+        let session_client = MockSessionRegistryDClient::new(&env, &session_reg);
+        let mentor = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let rbac = env.register_contract(None, MockRbac);
+        client.init_protocol_params(&rbac);
+
+        assert_eq!(client.get_dispute_rate_alert_bps(), DISPUTE_RATE_ALERT_BPS);
+
+        // 1 dispute / 10 sessions = 1000 bps: below the default 2000, no alert.
+        session_client.set_session_count(&mentor, &10u32);
+        escrow_client.set_escrow_mentor(&1, &mentor);
+        client.record_dispute_opened(&1, &0u64);
+        assert!(env
+            .events()
+            .all()
+            .filter_by_contract(&dashboard)
+            .events()
+            .is_empty());
+
+        // Governance lowers the threshold to 500 bps; the next dispute
+        // (2 / 10 = 2000 bps) fires the alert.
+        client.set_dispute_rate_alert_bps(&governance, &500u32);
+        assert_eq!(client.get_dispute_rate_alert_bps(), 500);
+        escrow_client.set_escrow_mentor(&2, &mentor);
+        client.record_dispute_opened(&2, &0u64);
+        assert!(!env
+            .events()
+            .all()
+            .filter_by_contract(&dashboard)
+            .events()
+            .is_empty());
     }
 }

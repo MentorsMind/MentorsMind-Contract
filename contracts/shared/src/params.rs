@@ -91,6 +91,11 @@ pub fn key_fee_gaming_max_transactions() -> Symbol { symbol_short!("FG_MAX_TX") 
 /// Default: `DEFAULT_FEE_GAMING_MIN_VOLUME` (500_000).
 pub fn key_fee_gaming_min_volume() -> Symbol { symbol_short!("FG_MIN_VL") }
 
+/// Mentor dispute rate (basis points) above which `health_dashboard` emits a
+/// `MentorDisputeRateAlert`.
+/// Default: 2000 (= 20%).
+pub fn key_dispute_rate_alert_bps() -> Symbol { symbol_short!("DSP_ALRT") }
+
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
 // ---------------------------------------------------------------------------
