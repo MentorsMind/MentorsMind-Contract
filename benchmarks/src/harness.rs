@@ -237,7 +237,7 @@ pub struct GasAccuracyResult {
     pub cpu_error_pct: f64,
     /// Relative error between actual and estimated memory, as a percentage.
     pub mem_error_pct: f64,
-    /// Whether the estimate is within the default tolerance (20%).
+    /// Whether the estimate is within the shared default tolerance (10%).
     pub passes_tolerance: bool,
 }
 
@@ -265,7 +265,7 @@ impl GasAccuracyResult {
         } else {
             0.0
         };
-        let passes_tolerance = cpu_error_pct <= 20.0;
+        let passes_tolerance = shared::GasEstimate::is_accurate(estimated_cpu, actual_cpu);
         Self {
             contract: contract.into(),
             operation: operation.into(),
@@ -318,7 +318,7 @@ pub fn print_gas_accuracy(results: &[GasAccuracyResult]) {
     }
     let failures = check_gas_accuracy(results);
     if !failures.is_empty() {
-        eprintln!("\n❌  {} estimate(s) exceeded 20% tolerance:", failures.len());
+        eprintln!("\n❌  {} estimate(s) exceeded 10% tolerance:", failures.len());
         for r in failures {
             eprintln!(
                 "  [{}/{}] estimated={} actual={} error={:.1}%",
