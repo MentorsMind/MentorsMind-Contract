@@ -45,6 +45,9 @@ fn dispute_rate_alert_bps(env: &Env) -> u32 {
     }
 }
 
+/// Number of most recent resolution durations kept for the rolling average.
+pub const RESOLUTION_HISTORY_LEN: u32 = 100;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisputeStats {
@@ -113,6 +116,9 @@ pub enum DataKey {
     /// Number of disputes ever opened against a given mentor, used by
     /// [`HealthDashboardContract::get_mentor_dispute_rate`].
     MentorDisputeCount(Address),
+    /// Rolling buffer (last [`RESOLUTION_HISTORY_LEN`]) of dispute resolution
+    /// durations in seconds, used to compute `avg_resolution_time_secs`.
+    ResolutionTimeHistory,
     /// Sequential index of mentor addresses for paginated dispute stats queries.
     MentorIndex(u32),
     /// Total number of unique mentors that have had disputes opened.
@@ -412,10 +418,6 @@ impl HealthDashboardContract {
         let _ = escrow_id;
         let mut stats = Self::load_dispute_stats(&env);
 
-        let prior_resolved = stats
-            .total_resolved_mentor_favor
-            .saturating_add(stats.total_resolved_learner_favor);
-
         if release_to_mentor {
             stats.total_resolved_mentor_favor = stats.total_resolved_mentor_favor.saturating_add(1);
         } else {
@@ -423,13 +425,26 @@ impl HealthDashboardContract {
                 stats.total_resolved_learner_favor.saturating_add(1);
         }
 
-        // Running average: new_avg = (old_avg * n + sample) / (n + 1)
-        let n = prior_resolved as u64;
-        stats.avg_resolution_time_secs = stats
-            .avg_resolution_time_secs
-            .saturating_mul(n)
-            .saturating_add(resolution_time_secs)
-            / n.saturating_add(1);
+        // Rolling window: keep the last RESOLUTION_HISTORY_LEN durations and
+        // recompute the mean over them, so one extreme dispute ages out.
+        let mut history: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ResolutionTimeHistory)
+            .unwrap_or(Vec::new(&env));
+        history.push_back(resolution_time_secs);
+        while history.len() > RESOLUTION_HISTORY_LEN {
+            history.pop_front();
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ResolutionTimeHistory, &history);
+
+        let mut sum: u64 = 0;
+        for d in history.iter() {
+            sum = sum.saturating_add(d);
+        }
+        stats.avg_resolution_time_secs = sum / (history.len() as u64);
 
         env.storage()
             .persistent()
@@ -2007,5 +2022,25 @@ mod test {
             .filter_by_contract(&dashboard)
             .events()
             .is_empty());
+    }
+
+    // Rolling-window average resolution time (#1547)
+
+    #[test]
+    fn test_avg_resolution_time_outlier_rolls_out_of_window() {
+        let (env, dashboard, _escrow_id, _session_reg) = setup_dispute();
+        let client = HealthDashboardContractClient::new(&env, &dashboard);
+
+        // One very long dispute followed by one normal one.
+        client.record_resolution(&1, &true, &1_000_000u64);
+        client.record_resolution(&2, &true, &100u64);
+        assert_eq!(client.get_dispute_stats().avg_resolution_time_secs, 500_050);
+
+        // After RESOLUTION_HISTORY_LEN more normal resolutions the outlier has
+        // left the window and no longer distorts the average.
+        for i in 0..RESOLUTION_HISTORY_LEN {
+            client.record_resolution(&(10 + i as u64), &true, &100u64);
+        }
+        assert_eq!(client.get_dispute_stats().avg_resolution_time_secs, 100);
     }
 }
