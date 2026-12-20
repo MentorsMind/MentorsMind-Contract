@@ -1,5 +1,4 @@
 #![no_std]
-#![allow(deprecated)]
 #![allow(dead_code, unused_assignments)]
 
 //! # Escrow Contract
@@ -81,7 +80,6 @@ use shared::{
     ReleaseFailure, FailureClassification, RecoveryState,
     calculate_next_retry,
     MAX_AUTO_RELEASE_ATTEMPTS, MANUAL_RECOVERY_THRESHOLD, StateTransitionContext,
-    CrossContractStateCheck,
     InvalidStateRecord,
     is_transition_expired, STATE_TRANSITION_TIMEOUT_SECS, EmergencyAction, EmergencyAdminRole,
     EmergencyAuditRecord, EmergencyCircuitBreaker, EmergencyMultisig, MultisigValidation, SafeMath,
@@ -103,13 +101,25 @@ use shared::{
     EvidenceSufficiency, PaymentTimingCheck, EscrowMultisigApproval,
     EmergencyFundLock, PaymentAuditEntry,
 };
+use shared::session_uniqueness::{
+    validate_session_nonce, detect_temporal_replay, MAX_SESSION_TIME_DRIFT_SECS,
+};
+
+
+/// Shortest allowed gap between escrow creation and `session_end_time`.
+pub const MIN_SESSION_DURATION_SECS: u64 = 300;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
     SessionAuthFailed = 1,
+    DuplicateEntry = 2,
+    SanctionedParty = 3,
+    /// `session_end_time` is not at least `MIN_SESSION_DURATION_SECS` ahead.
+    InvalidSessionEndTime = 4,
 }
+
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -349,10 +359,14 @@ pub struct FeeAppliedEventData {
 }
 
 /// Event data emitted when the graduated fee schedule is updated.
+///
+/// `has_previous` distinguishes the first configuration (no prior schedule, in
+/// which case `old_schedule` mirrors `new_schedule`) from later updates.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FeeScheduleUpdatedEventData {
-    pub old_schedule: Option<FeeSchedule>,
+    pub has_previous: bool,
+    pub old_schedule: FeeSchedule,
     pub new_schedule: FeeSchedule,
 }
 
@@ -368,6 +382,21 @@ pub trait StakingTierTrait {
 pub trait MultisigAdminTrait {
     fn get_proposal(env: Env, action_id: u32) -> ProposalRecordMirror;
     fn get_threshold(env: Env) -> u32;
+}
+
+/// Cross-contract client for the Insurance contract used for coverage verification.
+#[soroban_sdk::contractclient(name = "InsuranceClient")]
+pub trait InsuranceContractTrait {
+    fn deposit(env: Env, provider: Address, amount: i128) -> Result<(), soroban_sdk::Error>;
+    fn claim(env: Env, escrow_id: Symbol, learner: Address, amount: i128) -> Result<(), soroban_sdk::Error>;
+    fn get_coverage_ratio(env: Env) -> u32;
+    fn get_pool_balance(env: Env) -> i128;
+}
+
+/// Cross-contract client for the Sanctions contract used to screen escrow parties.
+#[soroban_sdk::contractclient(name = "SanctionsClient")]
+pub trait SanctionsContractTrait {
+    fn is_sanctioned(env: Env, address: Address) -> bool;
 }
 
 /// Local mirror of `multisig_admin::ProposalRecord` used for cross-contract
@@ -409,6 +438,8 @@ pub enum DataKey {
     StakingContract,
     ReputationContract,
     InsuranceContract,
+    /// Address of the Sanctions contract consulted when creating an escrow.
+    SanctionsContract,
     /// Interface registry consulted to authenticate cross-contract peers
     /// (staking/reputation/insurance) before they're wired in. Optional:
     /// absent config skips verification so tests/early deployments work
@@ -416,6 +447,8 @@ pub enum DataKey {
     InterfaceRegistry,
     /// Address of the MultisigAdmin contract used for emergency release approvals.
     MultisigAdmin,
+    /// Address of the sanctions contract used to block restricted parties.
+    SanctionsContract,
     /// PER-ESCROW failure tracking with exponential backoff (replaced global tracking)
     FailureRecord(u64),
     /// Watchlist of escrow IDs reported as stuck (after grace period elapsed).
@@ -428,6 +461,9 @@ pub enum DataKey {
     InvalidStateRecord(u64),
     /// ATOMIC STATE TRANSITIONS: Cross-contract state verification
     CrossContractStateCheck(u64),
+    /// Session nonce tracking for replay protection (#1121).
+    UsedSessionNonce(BytesN<32>),
+
     // -----------------------------------------------------------------------
     // Disaster-recovery keys
     // -----------------------------------------------------------------------
@@ -488,6 +524,11 @@ pub enum DataKey {
     // -----------------------------------------------------------------------
     /// Timestamps of dispute-related actions (open, resolution attempts)
     /// for a given escrow, used for payment-timing manipulation detection.
+    ///
+    /// Bounded: `_log_dispute_action` keeps the newest 20 entries and evicts
+    /// the oldest. `resolve_dispute_secure` reads the first entry as the time
+    /// the dispute was opened, so once eviction has happened that value is
+    /// later than the original opening.
     DisputeActionLog(u64),
     /// Number of evidence items on record for a given escrow, mirrored
     /// from the dispute-evidence contract when a secure resolution is
@@ -502,6 +543,10 @@ pub enum DataKey {
     /// Number of low-fee sessions released for a mentor/learner pair.
     LowFeeSessionCount(Address, Address),
     /// Payment audit trail for a given escrow.
+    ///
+    /// Not cleaned up: entries stay in persistent storage after the escrow
+    /// reaches `Released`, `Refunded` or `Resolved`. Nothing in this contract
+    /// removes them or lowers their TTL, and no archival event is emitted.
     PaymentAudit(u64),
 }
 
@@ -594,6 +639,11 @@ const DEFAULT_FEE_BPS: u32 = 500;
 
 const ESCROW_TTL_THRESHOLD: u32 = 500_000;
 const ESCROW_TTL_BUMP: u32 = 1_000_000;
+
+/// Maximum number of entries kept in an escrow's `DataKey::TransitionLog`
+/// (#1391). When the cap is reached the oldest entries are evicted first, so
+/// per-escrow storage stays bounded however many transitions are recorded.
+const MAX_TRANSITION_LOG_ENTRIES: u32 = 50;
 
 // ---------------------------------------------------------------------------
 // Gas-estimation heuristic constants (#761). Calibrated against
@@ -700,6 +750,17 @@ impl EscrowContract {
             .persistent()
             .extend_ttl(&DataKey::EscrowCount, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
 
+        // Start the admin cooling-off clock at initialization (#1392). Without
+        // this, `LastAdminChange` stays unset until the first admin change is
+        // accepted and the first proposal after `initialize` would bypass
+        // `ADMIN_COOLING_OFF_SECS` (an unset value read as 0).
+        env.storage()
+            .persistent()
+            .set(&DataKey::LastAdminChange, &env.ledger().timestamp());
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::LastAdminChange, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
+
         env.storage().persistent().set(&MILESTONE_ESCROW_COUNT, &0u64);
         env.storage()
             .persistent()
@@ -746,7 +807,7 @@ impl EscrowContract {
         let last_change: u64 = env.storage().persistent().get(&DataKey::LastAdminChange).unwrap_or(0);
         let current_time = env.ledger().timestamp();
 
-        if current_time < last_change + ADMIN_COOLING_OFF_SECS {
+        if current_time < last_change.saturating_add(ADMIN_COOLING_OFF_SECS) {
             panic!("Cooling-off period active");
         }
 
@@ -934,7 +995,7 @@ impl EscrowContract {
                 let multiplier = Self::_price_multiplier_bps(price);
                 schedule
                     .tier0_bps
-                    .safe_mul(&env, multiplier as i128)
+                    .safe_mul(&env, multiplier)
                     .safe_div(&env, 10_000) as u32
             }
             None => Self::_legacy_fee_from_price(price),
@@ -997,8 +1058,12 @@ impl EscrowContract {
         let pool_address: Option<Address> = env.storage().instance().get(&LIQUIDITY_POOL);
 
         if let Some(_pool) = pool_address {
-            // TODO: Implement actual pool contract integration
-            // Placeholder: return $0.75 (7,500,000) for testing
+            // Pool contract integration is tracked in Issue #210 (dynamic MNT/USDC price feed).
+            // Until that integration is live, the escrow falls back to a fixed placeholder
+            // price so that dynamic-fee calculations remain deterministic in tests and early
+            // deployments. The oracle contract is the canonical price source; this path is only
+            // reached when no oracle address has been configured.
+            // Placeholder: return $0.75 represented at 7-decimal precision (7_500_000).
             return 7_500_000;
         }
 
@@ -1015,6 +1080,47 @@ impl EscrowContract {
         admin.require_auth();
 
         env.storage().instance().set(&LIQUIDITY_POOL, &pool_address);
+    }
+
+    /// Set sanctions contract address (admin only).
+    pub fn set_sanctions_contract(env: Env, sanctions_contract: Address) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Admin, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
+        admin.require_auth();
+        env.storage()
+            .persistent()
+            .set(&DataKey::SanctionsContract, &sanctions_contract);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::SanctionsContract, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
+    }
+
+    fn assert_not_sanctioned(env: &Env, address: &Address) {
+        if let Some(sanctions_contract) = env
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::SanctionsContract)
+        {
+            env.storage().persistent().extend_ttl(
+                &DataKey::SanctionsContract,
+                ESCROW_TTL_THRESHOLD,
+                ESCROW_TTL_BUMP,
+            );
+            let sanctioned: bool = env.invoke_contract(
+                &sanctions_contract,
+                &Symbol::new(env, "is_sanctioned"),
+                (address.clone(),).into_val(env),
+            );
+            if sanctioned {
+                panic_with_error!(env, Error::SanctionedParty);
+            }
+        }
     }
 
     /// Enable or disable dynamic fee (admin only)
@@ -1142,6 +1248,8 @@ impl EscrowContract {
         Self::_validate_fee_schedule(&schedule);
 
         let old_schedule = env.storage().persistent().get::<_, FeeSchedule>(&DataKey::FeeSchedule);
+        let has_previous = old_schedule.is_some();
+        let old_schedule = old_schedule.unwrap_or_else(|| schedule.clone());
 
         env.storage().persistent().set(&DataKey::FeeSchedule, &schedule);
         env.storage()
@@ -1151,6 +1259,7 @@ impl EscrowContract {
         env.events().publish(
             (Symbol::new(&env, "Escrow"), Symbol::new(&env, "FeeScheduleUpdated")),
             FeeScheduleUpdatedEventData {
+                has_previous,
                 old_schedule,
                 new_schedule: schedule,
             },
@@ -1223,7 +1332,8 @@ impl EscrowContract {
         env.events().publish(
             (Symbol::new(&env, "Escrow"), Symbol::new(&env, "FeeScheduleUpdated")),
             FeeScheduleUpdatedEventData {
-                old_schedule: Some(old_schedule),
+                has_previous: true,
+                old_schedule,
                 new_schedule: schedule,
             },
         );
@@ -1362,6 +1472,33 @@ impl EscrowContract {
         );
     }
 
+    /// Set the sanctions contract address used to screen mentor and learner
+    /// when an escrow is created (admin only).
+    pub fn set_sanctions_contract(env: Env, admin: Address, sanctions: Address) {
+        let stored_admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Admin, ESCROW_TTL_THRESHOLD, ESCROW_TTL_BUMP);
+        admin.require_auth();
+        if admin != stored_admin {
+            panic!("Caller not authorized");
+        }
+        Self::_require_authorized_peer(&env, &sanctions, Symbol::new(&env, "sanctions_v1"));
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::SanctionsContract, &sanctions);
+        env.storage().persistent().extend_ttl(
+            &DataKey::SanctionsContract,
+            ESCROW_TTL_THRESHOLD,
+            ESCROW_TTL_BUMP,
+        );
+    }
+
     /// Read the mentor's staking tier via a cross-contract call. Returns 0 when
     /// no staking contract is configured.
     fn _mentor_tier(env: &Env, mentor: &Address) -> u32 {
@@ -1428,8 +1565,8 @@ impl EscrowContract {
 
             let multiplier = Self::_price_multiplier_bps(price);
             let scaled = tier_base
-                .safe_mul(env, multiplier as i128)
-                .safe_div(env, 10_000) as u32;
+                .safe_mul(env, multiplier)
+                .safe_div(env, 10_000);
             scaled.min(MAX_FEE_BPS)
         } else {
             tier_base
@@ -1605,6 +1742,14 @@ impl EscrowContract {
         session_end_time: u64,
         total_sessions: u32,
     ) -> u64 {
+        // A zero end time means "not set" and is kept for existing callers;
+        // any other value must leave at least MIN_SESSION_DURATION_SECS.
+        if session_end_time != 0
+            && session_end_time
+                <= env.ledger().timestamp().saturating_add(MIN_SESSION_DURATION_SECS)
+        {
+            panic_with_error!(&env, Error::InvalidSessionEndTime);
+        }
         let _guard = ReentrancyGuard::enter_with_caller(&env, symbol_short!("create"), learner.clone());
         Self::_create_escrow_internal(
             env.clone(),
@@ -1975,8 +2120,13 @@ impl EscrowContract {
     ///
     /// If cross-contract prechecks (reputation update, insurance check, fee
     /// calculation) fail, the failure is counted against
-    /// `MAX_FAILED_ATTEMPTS` (3).  After 3 consecutive failures the
-    /// auto-release path is permanently disabled for this escrow, and the
+    /// `MAX_AUTO_RELEASE_ATTEMPTS` (10).  Once that many attempts have failed
+    /// the auto-release path is permanently disabled for this escrow.
+    ///
+    /// There is no circuit breaker across escrows: a configured insurance
+    /// contract that fails, or reports a coverage ratio of 0, fails the
+    /// precheck for every escrow and stays integrated.
+    ///
     /// Attempt to automatically release an escrow after the configured delay.
     ///
     /// Anyone can call this to trigger automatic release if the session has ended
@@ -2180,19 +2330,11 @@ impl EscrowContract {
             .persistent()
             .get::<_, Address>(&DataKey::InsuranceContract)
         {
-            let result = env.try_invoke_contract::<(), soroban_sdk::Error>(
-                &insurance,
-                &Symbol::new(env, "verify_coverage_on_release"),
-                (
-                    escrow.id,
-                    escrow.mentor.clone(),
-                    escrow.amount,
-                )
-                    .into_val(env),
-            );
+            let result = InsuranceClient::new(env, &insurance)
+                .try_get_coverage_ratio();
             let ok = match result {
-                Ok(inner_result) => inner_result.is_ok(),
-                Err(_) => false,
+                Ok(Ok(ratio)) => ratio > 0, // Coverage is available if ratio > 0
+                _ => false,
             };
             if !ok {
                 return false;
@@ -2362,6 +2504,9 @@ impl EscrowContract {
         if mentor_pct > 100 {
             panic!("mentor_pct must be 0–100");
         }
+        // The learner's share is always derived, so the two can never disagree.
+        let learner_pct = 100 - mentor_pct;
+        debug_assert_eq!(mentor_pct + learner_pct, 100);
 
         if Self::is_isolated(env.clone(), escrow_id) {
             panic!("Escrow isolated pending manual review");
@@ -2730,6 +2875,10 @@ impl EscrowContract {
     ) -> u32 {
         proposer.require_auth();
 
+        if !MultisigValidation::is_non_zero_hash(&reason_hash) {
+            panic!("reason_hash cannot be a zero hash");
+        }
+
         let signers: Vec<Address> = env
             .storage()
             .persistent()
@@ -2995,6 +3144,7 @@ impl EscrowContract {
             .unwrap_or(EmergencyCircuitBreaker {
                 window_start: now,
                 released_in_window: 0,
+                full_cap_expiry: 0,
             });
         let updated_circuit = match MultisigValidation::check_circuit_breaker(
             &circuit,
@@ -3317,9 +3467,11 @@ impl EscrowContract {
 
         // ---- 3. Update failure record to mark recovery ----
         let now = env.ledger().timestamp();
-        failure.recovery_state = RecoveryState::Recovered;
-        failure.manual_recovery_at = now;
-        failure.manual_recovery_reason = recovery_reason_hash.clone();
+        shared::failure_tracking::mark_manual_recovery(
+            &env,
+            &mut failure,
+            recovery_reason_hash.clone(),
+        );
         Self::_set_failure_record(&env, escrow_id, &failure);
 
         // ---- 4. Emit audit event ----
@@ -3763,7 +3915,7 @@ impl EscrowContract {
         let mut result = Vec::new(&env);
 
         let count_u32 = count.min(u32::MAX as u64) as u32;
-        let (start, end) = Pagination::new(offset, limit).bounds(count_u32);
+        let (start, end) = Pagination::bounds(count_u32, offset, limit);
 
         // Escrow ids are 1-indexed; `start`/`end` are 0-indexed offsets
         // into the id space [1, count].
@@ -3972,6 +4124,9 @@ impl EscrowContract {
         if !Self::_is_token_approved(&env, &token_address) {
             panic!("Token not approved");
         }
+
+        Self::assert_not_sanctioned(&env, &mentor);
+        Self::assert_not_sanctioned(&env, &learner);
 
         // Every individual milestone must itself be a strictly positive,
         // economically sane amount. Validating only the summed total would
@@ -4443,6 +4598,9 @@ impl EscrowContract {
             .require_sufficient_for_division(amount, total_sessions as i128, "amount")
             .validate_or_panic();
 
+        Self::assert_not_sanctioned(&env, &mentor);
+        Self::assert_not_sanctioned(&env, &learner);
+
         // *** STRICT WHITELIST VALIDATION ***
         // This is the critical security check: only admin-approved tokens are accepted.
         // The token address is checked against the persistent whitelist registry.
@@ -4459,6 +4617,18 @@ impl EscrowContract {
             panic!("Dest asset token not approved");
         }
 
+        // --- Sanctions screening ---
+        if let Some(sanctions) = env
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::SanctionsContract)
+        {
+            let client = SanctionsClient::new(&env, &sanctions);
+            if client.is_sanctioned(&mentor) || client.is_sanctioned(&learner) {
+                panic_with_error!(&env, Error::SanctionedParty);
+            }
+        }
+
         // --- Auth ---
         learner.require_auth();
 
@@ -4468,12 +4638,30 @@ impl EscrowContract {
             panic!("Insufficient token balance");
         }
 
-        // --- Session uniqueness ---
+        // --- Session uniqueness & replay protection (#1121) ---
+        let session_bytes: BytesN<32> = env.crypto().sha256(&session_id.clone().to_xdr(&env)).into();
+        let nonce_key = DataKey::UsedSessionNonce(session_bytes);
+        let is_used = env.storage().persistent().has(&nonce_key);
+        if !validate_session_nonce(1, 1, is_used) {
+            panic_with_error!(&env, Error::DuplicateEntry);
+        }
+
+        let now = env.ledger().timestamp();
+        if session_end_time > 0 && now > session_end_time {
+            let replay_res = detect_temporal_replay(session_end_time, now, MAX_SESSION_TIME_DRIFT_SECS);
+            if replay_res.is_replay && (now - session_end_time) > MAX_SESSION_TIME_DRIFT_SECS {
+                panic!("Session timestamp too old");
+            }
+        }
+
+        env.storage().persistent().set(&nonce_key, &true);
+
         let session_key = (SESSION_KEY, session_id.clone());
         if env.storage().persistent().has(&session_key) {
             panic!("Session already exists");
         }
         env.storage().persistent().set(&session_key, &true);
+
 
         // --- Auto-release delay ---
         let auto_release_delay: u64 = env
@@ -5296,6 +5484,14 @@ impl EscrowContract {
         (preserved_audits, preserved_logs)
     }
 
+    fn write_immutable_rollback_audit(env: &Env, audit: &ImmutableRollbackAuditRecord) {
+        let key = DataKey::ImmutableRollbackAudit(audit.rollback_id);
+        if env.storage().persistent().has(&key) {
+            panic!("Immutable rollback audit record already exists");
+        }
+        env.storage().persistent().set(&key, audit);
+    }
+
     pub fn emergency_rollback(env: Env, proposal_id: u32, executor: Address) -> bool {
         executor.require_auth();
         let now = env.ledger().timestamp();
@@ -5368,9 +5564,7 @@ impl EscrowContract {
             executor: executor.clone(),
             success: true,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::ImmutableRollbackAudit(proposal_id), &audit);
+        Self::write_immutable_rollback_audit(&env, &audit);
         true
     }
 
@@ -5640,6 +5834,12 @@ fn transition_status(
         .persistent()
         .get(&log_key)
         .unwrap_or_else(|| Vec::new(env));
+    // Keep the log bounded (#1391): drop the oldest entries until there is room
+    // for the new one. A `while` (not an `if`) also trims a log that was
+    // already over the cap, for example one written before the cap existed.
+    while logs.len() >= MAX_TRANSITION_LOG_ENTRIES {
+        logs.pop_front();
+    }
     logs.push_back(log_entry);
     
     env.storage().persistent().set(&log_key, &logs);
@@ -5834,7 +6034,7 @@ impl EscrowContract {
     /// Attempt automatic recovery for invalid states
     fn attempt_invalid_state_recovery(env: &Env, escrow_id: u64) -> Result<bool, &'static str> {
         let key = (symbol_short!("ESCROW"), escrow_id);
-        let mut escrow: Escrow = env.storage().persistent()
+        let escrow: Escrow = env.storage().persistent()
             .get(&key)
             .ok_or("Escrow not found")?;
         
@@ -5867,6 +6067,7 @@ mod test {
         token::{Client as TokenClient, StellarAssetClient},
         Address, Env, Vec, IntoVal, Symbol, TryFromVal,
     };
+    extern crate sanctions;
 
     // -----------------------------------------------------------------------
     // Helpers
@@ -5981,6 +6182,73 @@ mod test {
         let id = f.create_escrow_at(1_000, 0);
         f.open_dispute(id);
         id
+    }
+
+    #[contract]
+    struct MockSanctionsContract;
+
+    #[contractimpl]
+    impl MockSanctionsContract {
+        pub fn set_sanctioned(env: Env, user: Address, sanctioned: bool) {
+            env.storage().persistent().set(&user, &sanctioned);
+        }
+
+        pub fn is_sanctioned(env: Env, user: Address) -> bool {
+            env.storage().persistent().get(&user).unwrap_or(false)
+        }
+    }
+
+    fn with_sanctions(f: &TestFixture) -> Address {
+        let sanctions = f.env.register_contract(None, MockSanctionsContract);
+        f.client().set_sanctions_contract(&f.admin, &sanctions);
+        sanctions
+    }
+
+    #[test]
+    fn test_create_escrow_rejects_sanctioned_mentor() {
+        let f = TestFixture::setup();
+        let sanctions = with_sanctions(&f);
+        MockSanctionsContractClient::new(&f.env, &sanctions).set_sanctioned(&f.mentor, &true);
+
+        let result = f.client().try_create_escrow(
+            &f.mentor,
+            &f.learner,
+            &500,
+            &symbol_short!("S1"),
+            &f.token_address,
+            &0u64,
+            &1u32,
+        );
+        assert_eq!(result, Err(Ok(Error::SanctionedParty)));
+    }
+
+    #[test]
+    fn test_create_escrow_rejects_sanctioned_learner() {
+        let f = TestFixture::setup();
+        let sanctions = with_sanctions(&f);
+        MockSanctionsContractClient::new(&f.env, &sanctions).set_sanctioned(&f.learner, &true);
+
+        let result = f.client().try_create_escrow(
+            &f.mentor,
+            &f.learner,
+            &500,
+            &symbol_short!("S1"),
+            &f.token_address,
+            &0u64,
+            &1u32,
+        );
+        assert_eq!(result, Err(Ok(Error::SanctionedParty)));
+    }
+
+    #[test]
+    fn test_create_escrow_allows_clean_parties_with_sanctions_configured() {
+        let f = TestFixture::setup();
+        let sanctions = with_sanctions(&f);
+        let client = MockSanctionsContractClient::new(&f.env, &sanctions);
+        client.set_sanctioned(&f.mentor, &false);
+        client.set_sanctioned(&f.learner, &false);
+
+        assert_eq!(f.create_escrow_at(500, 0), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -6587,9 +6855,9 @@ mod test {
     fn test_auto_release_before_window_panics() {
         let f = TestFixture::setup_full(500, 3_600);
         let now = f.env.ledger().timestamp();
-        let id = f.create_escrow_at(1_000, now + 100);
-        // advance to 1 s before window: now + 100 + 3600 - 1
-        advance_time(&f.env, 100 + 3_600 - 1);
+        let id = f.create_escrow_at(1_000, now + 1_000);
+        // advance to 1 s before window: now + 1000 + 3600 - 1
+        advance_time(&f.env, 1_000 + 3_600 - 1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             f.client().try_auto_release(&id);
         }));
@@ -6761,6 +7029,38 @@ mod test {
     }
 
     /// Test: Revoked token cannot be used to create escrow
+    #[test]
+    fn test_create_escrow_blocks_sanctioned_parties() {
+        let f = Setup::new();
+        let mentor = Address::generate(&f.env);
+        let learner = f.learner.clone();
+        let amount = 1_000_000;
+        f.token.mint(&learner, &amount);
+
+        let sanc_id = f.env.register_contract(None, sanctions::Sanctions);
+        let sanc = sanctions::SanctionsClient::new(&f.env, &sanc_id);
+        sanc.initialize(&f.admin);
+        f.client().set_sanctions_contract(&sanc_id);
+
+        let mentor_hash = sanctions::hash_address(&f.env, &mentor);
+        sanc.add_to_list(&mentor_hash);
+        let res = f.client().try_create_escrow(&mentor, &learner, &amount, &Symbol::new(&f.env, "s1"), &f.token.address, &0, &1);
+        assert!(res.is_err());
+
+        let learner_hash = sanctions::hash_address(&f.env, &learner);
+        sanc.add_to_list(&learner_hash);
+        let mentor2 = Address::generate(&f.env);
+        let res2 = f.client().try_create_escrow(&mentor2, &learner, &amount, &Symbol::new(&f.env, "s2"), &f.token.address, &0, &1);
+        assert!(res2.is_err());
+
+        // clean parties
+        sanc.remove_from_list(&mentor_hash);
+        sanc.remove_from_list(&learner_hash);
+        let mentor3 = Address::generate(&f.env);
+        let id = f.client().create_escrow(&mentor3, &learner, &amount, &Symbol::new(&f.env, "s3"), &f.token.address, &0, &1);
+        assert!(id > 0);
+    }
+
     #[test]
     fn test_revoked_token_cannot_create_escrow() {
         let f = TestFixture::setup();
@@ -7076,5 +7376,318 @@ mod test {
         assert!(!f.client().is_isolated(&id));
 
         f.client().release_funds(&f.learner, &id);
+    }
+    // -----------------------------------------------------------------------
+    // Transition log cap (#1391)
+    // -----------------------------------------------------------------------
+
+    /// Records `count` transitions for `escrow_id`, one per ledger second
+    /// starting at `first_timestamp`, so each log entry is identifiable by its
+    /// timestamp. `transition_status` is called directly: the escrow state
+    /// machine only allows a handful of real transitions per escrow, so the cap
+    /// could never be reached through the public entry points.
+    fn log_transitions(f: &TestFixture, escrow_id: u64, count: u32, first_timestamp: u64) {
+        f.env.as_contract(&f.contract_id, || {
+            for i in 0..count {
+                f.env.ledger().set_timestamp(first_timestamp + i as u64);
+                transition_status(
+                    &f.env,
+                    escrow_id,
+                    &EscrowStatus::Pending,
+                    &EscrowStatus::Active,
+                    &f.admin,
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_transition_log_stays_at_the_cap_after_many_transitions() {
+        let f = TestFixture::setup();
+        log_transitions(&f, 7, MAX_TRANSITION_LOG_ENTRIES * 3, 1_000);
+
+        let log = f.client().get_transition_log(&7u64);
+        assert_eq!(log.len(), MAX_TRANSITION_LOG_ENTRIES);
+        assert_eq!(MAX_TRANSITION_LOG_ENTRIES, 50);
+    }
+
+    #[test]
+    fn test_transition_log_evicts_the_oldest_entries_and_keeps_the_newest() {
+        let f = TestFixture::setup();
+        // 150 entries with timestamps 1000..=1149; only the newest 50 survive.
+        log_transitions(&f, 7, 150, 1_000);
+
+        let log = f.client().get_transition_log(&7u64);
+        assert_eq!(log.get(0).unwrap().timestamp, 1_100);
+        assert_eq!(log.get(log.len() - 1).unwrap().timestamp, 1_149);
+        for i in 1..log.len() {
+            assert_eq!(
+                log.get(i).unwrap().timestamp,
+                log.get(i - 1).unwrap().timestamp + 1,
+                "entries must stay in chronological order"
+            );
+        }
+    }
+
+    #[test]
+    fn test_transition_log_below_the_cap_keeps_every_entry() {
+        let f = TestFixture::setup();
+        log_transitions(&f, 7, MAX_TRANSITION_LOG_ENTRIES - 1, 1_000);
+
+        let log = f.client().get_transition_log(&7u64);
+        assert_eq!(log.len(), MAX_TRANSITION_LOG_ENTRIES - 1);
+        assert_eq!(log.get(0).unwrap().timestamp, 1_000);
+    }
+
+    #[test]
+    fn test_transition_log_at_the_cap_only_evicts_when_the_next_entry_arrives() {
+        let f = TestFixture::setup();
+        log_transitions(&f, 7, MAX_TRANSITION_LOG_ENTRIES, 1_000);
+
+        let full = f.client().get_transition_log(&7u64);
+        assert_eq!(full.len(), MAX_TRANSITION_LOG_ENTRIES);
+        assert_eq!(full.get(0).unwrap().timestamp, 1_000, "nothing is evicted at exactly the cap");
+
+        log_transitions(&f, 7, 1, 1_000 + MAX_TRANSITION_LOG_ENTRIES as u64);
+
+        let after = f.client().get_transition_log(&7u64);
+        assert_eq!(after.len(), MAX_TRANSITION_LOG_ENTRIES);
+        assert_eq!(after.get(0).unwrap().timestamp, 1_001, "exactly the oldest entry is evicted");
+        assert_eq!(
+            after.get(after.len() - 1).unwrap().timestamp,
+            1_000 + MAX_TRANSITION_LOG_ENTRIES as u64
+        );
+    }
+
+    #[test]
+    fn test_transition_log_cap_applies_per_escrow() {
+        let f = TestFixture::setup();
+        log_transitions(&f, 1, MAX_TRANSITION_LOG_ENTRIES + 30, 1_000);
+        log_transitions(&f, 2, 5, 5_000);
+
+        assert_eq!(f.client().get_transition_log(&1u64).len(), MAX_TRANSITION_LOG_ENTRIES);
+        let other = f.client().get_transition_log(&2u64);
+        assert_eq!(other.len(), 5);
+        assert_eq!(other.get(0).unwrap().timestamp, 5_000);
+    }
+
+    #[test]
+    fn test_transition_log_that_is_already_over_the_cap_is_trimmed_on_the_next_transition() {
+        let f = TestFixture::setup();
+        // A log written before the cap existed: 70 entries, timestamps 1..=70.
+        f.env.as_contract(&f.contract_id, || {
+            let mut legacy: Vec<EscrowTransitionLog> = Vec::new(&f.env);
+            for ts in 1..=70u64 {
+                legacy.push_back(EscrowTransitionLog {
+                    from: EscrowStatus::Pending,
+                    to: EscrowStatus::Active,
+                    actor: f.admin.clone(),
+                    timestamp: ts,
+                });
+            }
+            f.env.storage().persistent().set(&DataKey::TransitionLog(9), &legacy);
+        });
+        assert_eq!(f.client().get_transition_log(&9u64).len(), 70);
+
+        log_transitions(&f, 9, 1, 1_000);
+
+        let log = f.client().get_transition_log(&9u64);
+        assert_eq!(log.len(), MAX_TRANSITION_LOG_ENTRIES);
+        assert_eq!(log.get(0).unwrap().timestamp, 22, "the 21 oldest legacy entries are dropped");
+        assert_eq!(log.get(log.len() - 1).unwrap().timestamp, 1_000);
+    }
+
+    #[test]
+    fn test_transition_log_entry_records_from_to_and_actor() {
+        let f = TestFixture::setup();
+        log_transitions(&f, 3, 1, 4_242);
+
+        let log = f.client().get_transition_log(&3u64);
+        assert_eq!(log.len(), 1);
+        let entry = log.get(0).unwrap();
+        assert_eq!(entry.from, EscrowStatus::Pending);
+        assert_eq!(entry.to, EscrowStatus::Active);
+        assert_eq!(entry.actor, f.admin);
+        assert_eq!(entry.timestamp, 4_242);
+    }
+
+    #[test]
+    fn test_real_dispute_still_logs_its_transition_under_the_cap() {
+        let f = TestFixture::setup();
+        let id = f.create_escrow_at(1_000, 0);
+        f.open_dispute(id);
+
+        let log = f.client().get_transition_log(&id);
+        assert_eq!(log.len(), 1);
+        let entry = log.get(0).unwrap();
+        assert_eq!(entry.from, EscrowStatus::Active);
+        assert_eq!(entry.to, EscrowStatus::Disputed);
+        assert_eq!(entry.actor, f.learner);
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin cooling-off period (#1392)
+    // -----------------------------------------------------------------------
+
+    const COOLING_INIT_TIME: u64 = 1_000_000;
+
+    /// Initializes a fresh escrow contract with the ledger clock at `timestamp`.
+    fn init_at(env: &Env, timestamp: u64) -> (EscrowContractClient<'_>, Address, Address) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(timestamp);
+
+        let admin = Address::generate(env);
+        let treasury = Address::generate(env);
+        let contract_id = env.register_contract(None, EscrowContract);
+        let client = EscrowContractClient::new(env, &contract_id);
+        client.initialize(&admin, &treasury, &0u32, &Vec::<Address>::new(env), &0u64);
+        (client, contract_id, admin)
+    }
+
+    fn pending_admin_transfer_exists(env: &Env, contract_id: &Address) -> bool {
+        env.as_contract(contract_id, || {
+            env.storage().persistent().has(&DataKey::PendingAdminTransfer)
+        })
+    }
+
+    #[test]
+    fn test_initialize_stores_the_initialization_time_as_last_admin_change() {
+        let env = Env::default();
+        let (_client, contract_id, _admin) = init_at(&env, COOLING_INIT_TIME);
+
+        let stored: Option<u64> = env.as_contract(&contract_id, || {
+            env.storage().persistent().get(&DataKey::LastAdminChange)
+        });
+        assert_eq!(stored, Some(COOLING_INIT_TIME));
+    }
+
+    #[test]
+    fn test_first_admin_proposal_inside_the_cooling_off_window_is_rejected() {
+        let env = Env::default();
+        let (client, contract_id, _admin) = init_at(&env, COOLING_INIT_TIME);
+        let new_admin = Address::generate(&env);
+
+        advance_time(&env, 100);
+        assert!(client.try_propose_admin_change(&new_admin).is_err());
+        assert!(!pending_admin_transfer_exists(&env, &contract_id));
+    }
+
+    #[test]
+    fn test_first_admin_proposal_one_second_before_the_window_ends_is_rejected() {
+        let env = Env::default();
+        let (client, contract_id, _admin) = init_at(&env, COOLING_INIT_TIME);
+        let new_admin = Address::generate(&env);
+
+        advance_time(&env, ADMIN_COOLING_OFF_SECS - 1);
+        assert!(client.try_propose_admin_change(&new_admin).is_err());
+        assert!(!pending_admin_transfer_exists(&env, &contract_id));
+    }
+
+    #[test]
+    fn test_first_admin_proposal_is_accepted_when_the_window_has_elapsed() {
+        let env = Env::default();
+        let (client, contract_id, _admin) = init_at(&env, COOLING_INIT_TIME);
+        let new_admin = Address::generate(&env);
+
+        advance_time(&env, ADMIN_COOLING_OFF_SECS);
+        client.propose_admin_change(&new_admin);
+
+        let pending: AdminTransfer = env.as_contract(&contract_id, || {
+            env.storage().persistent().get(&DataKey::PendingAdminTransfer).unwrap()
+        });
+        assert_eq!(pending.new_admin, new_admin);
+        assert_eq!(
+            pending.effective_at,
+            COOLING_INIT_TIME + ADMIN_COOLING_OFF_SECS + MIN_ADMIN_TIMELOCK_SECS
+        );
+    }
+
+    #[test]
+    fn test_cooling_off_restarts_after_an_admin_change_is_accepted() {
+        let env = Env::default();
+        let (client, _contract_id, _admin) = init_at(&env, COOLING_INIT_TIME);
+        let second_admin = Address::generate(&env);
+        let third_admin = Address::generate(&env);
+
+        advance_time(&env, ADMIN_COOLING_OFF_SECS);
+        client.propose_admin_change(&second_admin);
+        advance_time(&env, MIN_ADMIN_TIMELOCK_SECS);
+        client.accept_admin_role(&second_admin);
+
+        // The change was just accepted, so another proposal must wait again.
+        assert!(client.try_propose_admin_change(&third_admin).is_err());
+
+        advance_time(&env, ADMIN_COOLING_OFF_SECS);
+        client.propose_admin_change(&third_admin);
+    }
+
+    #[test]
+    fn test_create_escrow_rejects_past_and_too_near_session_end_times() {
+        let f = TestFixture::setup();
+        f.env.ledger().set_timestamp(10_000);
+        let create = |end: u64, session: Symbol| {
+            f.client().try_create_escrow(
+                &f.mentor,
+                &f.learner,
+                &500,
+                &session,
+                &f.token_address,
+                &end,
+                &1u32,
+            )
+        };
+
+        // Already in the past.
+        assert_eq!(
+            create(9_999, symbol_short!("S_PAST")),
+            Err(Ok(Error::InvalidSessionEndTime))
+        );
+        // Not far enough ahead: exactly now + MIN_SESSION_DURATION_SECS.
+        assert_eq!(
+            create(10_000 + MIN_SESSION_DURATION_SECS, symbol_short!("S_NEAR")),
+            Err(Ok(Error::InvalidSessionEndTime))
+        );
+        // One second beyond the minimum is accepted.
+        assert!(create(10_000 + MIN_SESSION_DURATION_SECS + 1, symbol_short!("S_OK")).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_dispute_split_always_sums_to_the_escrow_amount() {
+        for pct in [100u32, 50, 0] {
+            let f = TestFixture::setup();
+            let id = setup_disputed(&f);
+            f.client().resolve_dispute(&id, &pct);
+            let e = f.client().get_escrow(&id);
+            // `net_amount` holds the mentor share, `platform_fee` the learner share.
+            assert_eq!(e.net_amount + e.platform_fee, e.amount);
+            assert_eq!(e.net_amount, e.amount * pct as i128 / 100);
+        }
+
+        let f = TestFixture::setup();
+        let id = setup_disputed(&f);
+        assert!(f.client().try_resolve_dispute(&id, &101u32).is_err());
+        assert_eq!(f.client().get_escrow(&id).status, EscrowStatus::Disputed);
+    }
+
+    #[test]
+    #[should_panic(expected = "Immutable rollback audit record already exists")]
+    fn test_immutable_rollback_audit_cannot_be_overwritten() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, EscrowContract);
+        let audit = ImmutableRollbackAuditRecord {
+            rollback_id: 7,
+            snapshot_id: 1,
+            evidence_hash: BytesN::from_array(&env, &[0; 32]),
+            preserved_emergency_audits: 0,
+            preserved_transition_logs: 0,
+            timestamp: 0,
+            executor: Address::generate(&env),
+            success: true,
+        };
+
+        env.as_contract(&contract_id, || {
+            EscrowContract::write_immutable_rollback_audit(&env, &audit);
+            EscrowContract::write_immutable_rollback_audit(&env, &audit);
+        });
     }
 }

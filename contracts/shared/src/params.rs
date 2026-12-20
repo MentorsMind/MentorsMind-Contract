@@ -81,6 +81,35 @@ pub fn key_tier_gold() -> Symbol { symbol_short!("TIER_GLD") }
 /// Default: 604_800 (= 7 days).
 pub fn key_sub_expiry_grace() -> Symbol { symbol_short!("SUB_EXP") }
 
+/// System load level above which dynamic fees surge (#1566).
+/// Default: 1000 (load units). Above twice this value, fees hit the maximum.
+pub fn key_high_load_threshold() -> Symbol { symbol_short!("HI_LOAD") }
+/// Transaction count above which `detect_fee_gaming` flags a user (governance-tunable).
+/// Default: `DEFAULT_FEE_GAMING_MAX_TRANSACTIONS` (20).
+pub fn key_fee_gaming_max_transactions() -> Symbol { symbol_short!("FG_MAX_TX") }
+/// Total volume below which `detect_fee_gaming` flags a user (governance-tunable).
+/// Default: `DEFAULT_FEE_GAMING_MIN_VOLUME` (500_000).
+pub fn key_fee_gaming_min_volume() -> Symbol { symbol_short!("FG_MIN_VL") }
+
+/// Amount (in USD, 3-decimal units) above which a transaction is a "large
+/// transaction" for regulatory reporting.
+/// Default: `DEFAULT_LARGE_TX_THRESHOLD_USD` (10_000_000 = 10,000 USD).
+pub fn key_large_tx_threshold_usd() -> Symbol { symbol_short!("LG_TX_USD") }
+
+/// Seconds a velocity-limit hold lasts before it expires automatically.
+/// Default: `DEFAULT_HOLD_DURATION_SECS` (86_400 = 24 hours).
+pub fn key_hold_duration_secs() -> Symbol { symbol_short!("HOLD_SECS") }
+
+/// Grace period in seconds during which an expired mentor verification is
+/// still treated as valid.
+/// Default: `DEFAULT_VERIFICATION_GRACE_PERIOD_SECS` (604_800 = 7 days).
+pub fn key_verification_grace_period_secs() -> Symbol { symbol_short!("VRF_GRACE") }
+
+/// Minimum number of ledgers a liquidity provider must hold a deposit before
+/// it may be withdrawn (lending pool anti-yield-sniping lock-up, #1625).
+/// Default: `DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS` (17_280 ≈ 1 day at 5s/ledger).
+pub fn key_min_deposit_lock_ledgers() -> Symbol { symbol_short!("MIN_LOCK") }
+
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
 // ---------------------------------------------------------------------------
@@ -94,6 +123,15 @@ pub const DEFAULT_TIER_BRONZE: i128       = 100;
 pub const DEFAULT_TIER_SILVER: i128       = 500;
 pub const DEFAULT_TIER_GOLD: i128         = 2_000;
 pub const DEFAULT_SUB_EXPIRY_GRACE: i128  = 7 * 24 * 60 * 60; // 7 days in seconds
+pub const DEFAULT_HIGH_LOAD_THRESHOLD: i128 = 1_000;
+pub const DEFAULT_FEE_GAMING_MAX_TRANSACTIONS: i128 = 20;
+pub const DEFAULT_FEE_GAMING_MIN_VOLUME: i128 = 500_000;
+pub const DEFAULT_HOLD_DURATION_SECS: i128 = 24 * 60 * 60; // 24 hours
+pub const DEFAULT_LARGE_TX_THRESHOLD_USD: i128 = 10_000_000; // 10,000 USD at 3 decimals
+pub const DEFAULT_VERIFICATION_GRACE_PERIOD_SECS: i128 = 7 * 24 * 60 * 60; // 7 days
+/// Minimum ledgers between a lender's deposit and its withdrawal
+/// (lending pool lock-up).  Default: 17_280 ≈ 1 day at 5s/ledger.
+pub const DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS: i128 = 17_280;
 
 // ---------------------------------------------------------------------------
 // RBAC role name used to gate set_param
@@ -211,6 +249,7 @@ pub fn set_param(env: &Env, caller: &Address, key: &Symbol, value: i128) {
 ///
 /// Returns the governance-stored value for each key that has one, and the
 /// compile-time default for keys that governance has not yet updated.
+#[deprecated(note = "use get_params_paginated for bounded responses")]
 pub fn get_all_params(env: &Env) -> Vec<(Symbol, i128)> {
     let keys: Vec<Symbol> = env
         .storage()
@@ -260,5 +299,26 @@ pub fn get_all_params(env: &Env) -> Vec<(Symbol, i128)> {
         }
     }
 
+    out
+}
+
+/// Return a paginated slice of protocol parameters for off-chain monitoring.
+///
+/// Includes canonical defaults and any governance-registered extra keys.
+/// `page` is 0-indexed; `page_size` is clamped to `MAX_PAGE_SIZE`.
+pub fn get_params_paginated(env: &Env, page: u32, page_size: u32) -> Vec<(Symbol, i128)> {
+    let all = get_all_params(env);
+    let total = all.len();
+    let start = page.saturating_mul(page_size);
+    let (_, end) = crate::pagination::Pagination::bounds(total, start, page_size);
+
+    let mut out: Vec<(Symbol, i128)> = Vec::new(env);
+    let mut i = start;
+    while i < end {
+        if let Some(item) = all.get(i) {
+            out.push_back(item);
+        }
+        i += 1;
+    }
     out
 }

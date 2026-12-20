@@ -3,8 +3,6 @@
 use shared::privacy::{
     contain_data_breach, detect_cross_session_leak, record_session_owner, CrossSessionLeakResult,
 };
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec};
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, BytesN, Env, Symbol, Vec, String};
 use shared::{
     // learner protection
     assess_vulnerability,
@@ -20,7 +18,6 @@ use shared::{
     enforce_learner_fair_pricing as shared_enforce_learner_fair_pricing,
     evaluate_fair_access,
     identify_exploitation_patterns as shared_identify_exploitation_patterns,
-    compute_welfare_status as shared_compute_welfare_status,
     VulnerabilityAssessment, EmergencyIntervention, LearnerProtectionRecord,
     // resource management
     allocate_system_resources, manage_session_load, detect_abuse_patterns, check_emergency_trigger,
@@ -36,10 +33,8 @@ use shared::{
     CoordinationFlag,
     CoordinationPattern,
     DemandAuthenticity,
-    EmergencyIntervention,
     FairAccessDecision,
     FairResourceAllocation,
-    LearnerProtectionRecord,
     LoadValidationResult,
     PerformanceInterventionRecord,
     PriceCoordinationFlag,
@@ -48,7 +43,6 @@ use shared::{
     SocialProofRecord,
     TimeSlotFairnessAnalysis,
     TimeSlotInfo,
-    VulnerabilityAssessment,
     PERFORMANCE_RESTORATION_COOLDOWN_SECS,
     // Session uniqueness & replay detection (#905)
     validate_session_nonce,
@@ -77,7 +71,7 @@ use shared::recording_integrity::ConsentRecord;
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, BytesN, Env, Map,
-    Symbol, Vec,
+    String, Symbol, Vec,
 };
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
@@ -377,6 +371,40 @@ impl SessionRegistry {
         let _assessed_price =
             Self::enforce_fair_pricing(env.clone(), learner.clone(), mentor.clone(), amount);
         Self::assess_learner_vulnerability(env.clone(), learner.clone(), mentor.clone(), amount);
+
+        // Welfare check: read the vulnerability record just written above and
+        // compute the learner's welfare status.  Session creation is NOT
+        // blocked — this is advisory only.  If the learner is at high risk
+        // a LearnerWelfareAlert event is emitted so off-chain monitors can act.
+        {
+            let vulnerability: VulnerabilityAssessment = env
+                .storage()
+                .persistent()
+                .get(&DataKey::LearnerVulnerabilityRecord(
+                    learner.clone(),
+                    mentor.clone(),
+                ))
+                .unwrap_or(VulnerabilityAssessment {
+                    at_risk: false,
+                    risk_score: 0,
+                    high_recurrence: false,
+                    affordability_concern: false,
+                    recurrence_count: 0,
+                });
+            // No exploitation patterns are available at registration time;
+            // use 0 so welfare_risk_score mirrors the vulnerability score alone.
+            let welfare = shared_compute_welfare_status(vulnerability, 0);
+            if welfare.support_required {
+                env.events().publish(
+                    (
+                        symbol_short!("welfare"),
+                        Symbol::new(&env, "LearnerWelfareAlert"),
+                        learner.clone(),
+                    ),
+                    (mentor.clone(), welfare.welfare_risk_score),
+                );
+            }
+        }
 
         // Scalability protection: track requested booking-capacity units and
         // re-score this mentor's resource-competition/load risk before
@@ -762,6 +790,13 @@ impl SessionRegistry {
             }
         }
         result
+    }
+
+    pub fn get_sessions_by_mentor_count(env: Env, mentor: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MentorSessionCount(mentor))
+            .unwrap_or(0)
     }
 
     /// Get paginated session IDs for a learner.

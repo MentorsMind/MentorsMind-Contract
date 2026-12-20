@@ -3,7 +3,7 @@
 //! Protects against users importing fake credentials from other platforms,
 //! creating false cross-platform identities, or exploiting reputation bridging mechanisms.
 
-use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol};
 
 /// Minimum reliability score (basis points) required for an external platform
 pub const MIN_PLATFORM_RELIABILITY_BPS: u32 = 6000; // 60%
@@ -66,6 +66,22 @@ pub fn verify_cross_platform_attestation(
     attestation.attestation_hash == *expected_hash
         && platform_reliability_bps >= MIN_PLATFORM_RELIABILITY_BPS
         && attestation.reputation_score > 0
+}
+
+/// Gate for accepting a cross-platform attestation (#1573).
+///
+/// Returns `false` for attestations from platforms whose reliability is below
+/// `MIN_PLATFORM_RELIABILITY_BPS`, so sub-threshold platforms carry no weight.
+/// The caller is responsible for storing the attestation only when this returns `true`.
+pub fn accept_cross_platform_attestation(
+    attestation: &CrossPlatformAttestation,
+    expected_hash: &BytesN<32>,
+    platform_reliability_bps: u32,
+) -> bool {
+    if platform_reliability_bps < MIN_PLATFORM_RELIABILITY_BPS {
+        return false;
+    }
+    verify_cross_platform_attestation(attestation, expected_hash, platform_reliability_bps)
 }
 
 /// Computes an isolated/discounted reputation score to prevent ecosystem manipulation.
@@ -159,5 +175,34 @@ mod tests {
 
         let res_low = check_identity_consistency(&user, &remote, 5000);
         assert!(!res_low.is_consistent);
+    }
+}
+
+#[cfg(test)]
+mod accept_gate_tests {
+    use super::*;
+    use soroban_sdk::Env;
+
+    fn sample(env: &Env) -> (CrossPlatformAttestation, BytesN<32>) {
+        let hash: BytesN<32> = env
+            .crypto()
+            .sha256(&soroban_sdk::Bytes::from_slice(env, b"attest"))
+            .into();
+        let att = CrossPlatformAttestation {
+            platform: Symbol::new(env, "ext"),
+            external_id: Symbol::new(env, "user1"),
+            reputation_score: 500,
+            attestation_hash: hash.clone(),
+            verified_at: 0,
+        };
+        (att, hash)
+    }
+
+    #[test]
+    fn test_sub_threshold_platform_is_rejected() {
+        let env = Env::default();
+        let (att, hash) = sample(&env);
+        assert!(!accept_cross_platform_attestation(&att, &hash, MIN_PLATFORM_RELIABILITY_BPS - 1));
+        assert!(accept_cross_platform_attestation(&att, &hash, MIN_PLATFORM_RELIABILITY_BPS));
     }
 }

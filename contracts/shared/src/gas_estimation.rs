@@ -6,8 +6,10 @@
 //! operation that hasn't run yet. Estimate functions therefore use a
 //! heuristic derived from current storage state and the number of
 //! cross-contract calls the real operation performs; tests compare the
-//! heuristic against `env.budget()` readings taken around the real
-//! operation.
+//! heuristic against `env.budget().cpu_instruction_cost()` readings taken
+//! after resetting the budget and executing the corresponding operation on
+//! the same representative fixture. Re-run these measurements when the
+//! operation's storage or cross-contract-call pattern changes.
 use soroban_sdk::contracttype;
 
 /// A heuristic cost estimate for a protocol operation, returned by
@@ -39,8 +41,8 @@ impl GasEstimate {
 
     /// Maximum allowed relative error between estimated and actual CPU
     /// instructions for an estimate to be considered accurate, expressed
-    /// in basis points (1/100 of a percent). Default: 2_000 bps = 20%.
-    pub const DEFAULT_TOLERANCE_BPS: u32 = 2_000;
+    /// in basis points (1/100 of a percent). Default: 1_000 bps = 10%.
+    pub const DEFAULT_TOLERANCE_BPS: u32 = 1_000;
 
     /// Compute the total estimated CPU instructions from a base plus
     /// per-operation costs.
@@ -62,10 +64,8 @@ impl GasEstimate {
         if estimated == 0 || actual == 0 {
             return false;
         }
-        let larger = u64::max(estimated, actual);
-        let smaller = u64::min(estimated, actual);
-        let diff = larger - smaller;
-        let allowed = (larger * (tolerance_bps as u64)) / 10_000;
+        let diff = estimated.abs_diff(actual);
+        let allowed = (estimated * (tolerance_bps as u64)) / 10_000;
         diff <= allowed
     }
 

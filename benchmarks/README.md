@@ -9,7 +9,7 @@ This directory contains the performance benchmark harness for all MentorsMind sm
 1. [Running the Benchmarks](#1-running-the-benchmarks)
 2. [Understanding the Output](#2-understanding-the-output)
 3. [Metrics Captured](#3-metrics-captured)
-4. [The 10% Regression Gate](#4-the-10-regression-gate)
+4. [The 5% Regression Gate](#4-the-5-regression-gate)
 5. [Updating Baselines](#5-updating-baselines)
 6. [The history/ Directory and Trend Charts](#6-the-history-directory-and-trend-charts)
 7. [Adding a New Suite](#7-adding-a-new-suite)
@@ -59,7 +59,7 @@ Console output looks like this on a clean run:
   release_funds                  cpu=       650,000  mem=    12,240
   ...
 
-✅  All metrics within 10% of baseline.
+✅  All metrics within 5% of baseline.
 📚  History record written to benchmarks/history/2026-09-25_a1b2c3d4.json
 ```
 
@@ -90,15 +90,15 @@ Each `BenchResult` record carries the following fields:
 
 ---
 
-## 4. The 10% Regression Gate
+## 4. The 5% Regression Gate
 
 After all suites run, `harness::check_regressions` loads `benchmarks/baselines.json` and checks every metric in the table above against the stored baseline. A regression is triggered when:
 
 ```
-(measured - baseline) / baseline > 0.10
+(measured - baseline) / baseline > 0.05
 ```
 
-i.e., the measured value is **more than 10% higher** than the baseline. Improvements (lower values) never trigger a failure.
+i.e., the measured value is **more than 5% higher** than the baseline. Improvements (lower values) never trigger a failure.
 
 **Special cases:**
 
@@ -312,7 +312,7 @@ The benchmark binary integrates with GitHub Actions automatically when the follo
 **Regression annotations:** when regressions are found, the harness emits GitHub Actions `::error` workflow commands that surface as annotations directly in the PR diff view:
 
 ```
-::error title=Performance Regression [escrow/create_escrow]::Metric `cpu_instructions` exceeded 10% baseline — baseline=890000, measured=1026270, delta=+15.3%
+::error title=Performance Regression [escrow/create_escrow]::Metric `cpu_instructions` exceeded 5% baseline — baseline=890000, measured=1026270, delta=+15.3%
 ```
 
 **Exit codes:**

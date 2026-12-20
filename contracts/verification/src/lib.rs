@@ -13,19 +13,45 @@ use shared::{
     trigger_rollback, execute_with_recovery, RecoveryState, RollbackProtector,
 };
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
     Symbol, Vec,
 };
+use shared::metadata_validation::{audit_information_accuracy, InformationAuditRecord};
+use shared::cross_contract_auth::{ContractRegistry, InterfaceRegistryLookup};
+use shared::params::{get_param, key_verification_grace_period_secs, ParamKey};
 
-/// Default grace period: 7 days in seconds
+
+/// Default grace period: 7 days in seconds. Used as the fallback for the
+/// governance-managed `VRF_GRACE` protocol parameter.
 const DEFAULT_GRACE_PERIOD_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Interface id an address must be registered under in the interface
+/// registry before it can become a certification authority.
+const CERTIFICATION_AUTHORITY_INTERFACE: &str = "certification_authority_v1";
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum Error {
     IdentityMismatch = 1,
+    /// The address is not registered as a `certification_authority_v1`
+    /// implementation in the interface registry.
+    InvalidAuthority = 2,
+    /// No interface registry has been configured.
+    InterfaceRegistryNotSet = 3,
 }
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetadataManipulationAlert {
+    #[topic]
+    pub category: Symbol,
+    #[topic]
+    pub mentor: Address,
+    pub disinformation_score: u32,
+    pub timestamp: u64,
+}
+
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,15 +61,12 @@ pub enum DataKey {
     Admin,
     Verification(Address),
     Tier(Address),
-    IPRecord(Symbol),           // IP records by IP ID
-    ContentOwnership(Symbol),   // Content ownership by content ID
-    IPUsage(Symbol, Address),   // IP usage by IP ID and user
-    InfringementCase(Symbol),   // Infringement cases by case ID
-    TakedownRequest(Symbol),    // Takedown requests by request ID
-    RecoveryAction(Symbol),     // Recovery actions by action ID
     GracePeriod,
     CertificationAuthority(Address),
+    /// Ledger timestamp (`revoked_at: u64`) at which the credential was revoked.
     RevokedCredential(BytesN<32>),
+    /// Interface registry used to validate certification authorities.
+    InterfaceRegistry,
     AdmissionCriteria(Address),
     AccessPattern(Address),
     VerificationOnboardingProtection(Address),
@@ -56,7 +79,9 @@ pub enum DataKey {
     AccountMonitoringLog(Address),
     CrossPlatformCreds(Address, Symbol),
     BridgedIdentity(Address, Symbol),
+    InformationAuditRecord(Address),
 }
+
 
 /// Maximum rolling outcome scores retained per (mentor, specialization) for
 /// fraud/expertise scoring.
@@ -83,36 +108,6 @@ pub struct VerificationStatus {
 }
 
 #[contracttype]
-#[derive(Clone, Debug)]
-pub struct TakedownRequest {
-    pub request_id: Symbol,
-    pub content_id: Symbol,
-    pub ip_id: Symbol,
-    pub requester: Address,
-    pub target_platform: Symbol,
-    pub reason: Symbol,
-    pub evidence_hash: BytesN<32>,
-    pub requested_at: u64,
-    pub status: Symbol, // "pending", "processing", "completed", "rejected"
-    pub processed_by: Option<Address>,
-    pub processed_at: Option<u64>,
-}
-
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct RecoveryAction {
-    pub action_id: Symbol,
-    pub ip_id: Symbol,
-    pub recovery_type: Symbol, // "takedown", "dmca", "legal", "platform_report"
-    pub target: Address,
-    pub initiated_by: Address,
-    pub initiated_at: u64,
-    pub completed_at: Option<u64>,
-    pub status: Symbol, // "initiated", "in_progress", "completed", "failed"
-    pub outcome: Option<Symbol>,
-}
-
-#[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MentorVerifiedEventData {
     pub credential_hash: BytesN<32>,
@@ -124,6 +119,13 @@ pub struct MentorVerifiedEventData {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerificationRevokedEventData {
     pub revoked: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CredentialRevokedEventData {
+    pub credential_hash: BytesN<32>,
+    pub revoked_at: u64,
 }
 
 #[contracttype]
@@ -141,6 +143,19 @@ pub struct CertificationAuthorityRecord {
     pub registered_at: u64,
     pub reputation_bps: u32,
     pub active: bool,
+}
+
+#[contractclient(name = "VerificationContractClient")]
+pub trait VerificationTrait {
+    fn is_verified(env: Env, mentor: Address) -> bool;
+    fn get_verification_status(env: Env, mentor: Address) -> VerificationStatus;
+    fn submit_verification(
+        env: Env,
+        user: Address,
+        platform: Symbol,
+        credential_hash: BytesN<32>,
+        identity: CrossPlatformIdentity,
+    ) -> Result<(), Error>;
 }
 
 #[contract]
@@ -178,17 +193,13 @@ impl VerificationContract {
             .get(&DataKey::Admin)
             .expect("Not initialized");
         admin.require_auth();
-        if env.storage().persistent().get(&DataKey::RevokedCredential(credential_hash.clone())).unwrap_or(false) {
+        let now = env.ledger().timestamp();
+        if Self::is_revoked(env.clone(), credential_hash.clone(), now) {
             panic!("Credential revoked");
         }
-        let now = env.ledger().timestamp();
-        
-        let grace_period = env
-            .storage()
-            .persistent()
-            .get::<DataKey, u64>(&DataKey::GracePeriod)
-            .unwrap_or(DEFAULT_GRACE_PERIOD_SECS);
-        
+
+        let grace_period = Self::grace_period_secs(&env);
+
         let rec = VerificationRecord {
             credential_hash,
             verified_at: now,
@@ -248,17 +259,52 @@ impl VerificationContract {
         );
     }
 
-    pub fn register_certification_authority(
-        env: Env,
-        authority: Address,
-        reputation_bps: u32,
-    ) {
+    /// Set the interface registry used to validate certification
+    /// authorities (admin only).
+    pub fn set_interface_registry(env: Env, registry: Address) {
         let admin: Address = env
             .storage()
             .persistent()
             .get(&DataKey::Admin)
             .expect("Not initialized");
         admin.require_auth();
+        env.storage()
+            .persistent()
+            .set(&DataKey::InterfaceRegistry, &registry);
+    }
+
+    /// Return the configured interface registry, if any.
+    pub fn get_interface_registry(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::InterfaceRegistry)
+    }
+
+    /// Register a certification authority (admin only).
+    ///
+    /// The address must be registered in the interface registry under
+    /// `certification_authority_v1`; otherwise `Error::InvalidAuthority` is
+    /// returned and nothing is stored.
+    pub fn register_certification_authority(
+        env: Env,
+        authority: Address,
+        reputation_bps: u32,
+    ) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        admin.require_auth();
+
+        let registry: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::InterfaceRegistry)
+            .ok_or(Error::InterfaceRegistryNotSet)?;
+        let interface_id = Symbol::new(&env, CERTIFICATION_AUTHORITY_INTERFACE);
+        if !InterfaceRegistryLookup::is_authorized(&env, &registry, &authority, interface_id) {
+            return Err(Error::InvalidAuthority);
+        }
+
         let record = CertificationAuthorityRecord {
             authority: authority.clone(),
             registered_at: env.ledger().timestamp(),
@@ -272,6 +318,7 @@ impl VerificationContract {
             (symbol_short!("Verify"), symbol_short!("AuthReg"), authority),
             record.reputation_bps,
         );
+        Ok(())
     }
 
     pub fn validate_certification_authority(env: Env, authority: Address) -> bool {
@@ -289,13 +336,38 @@ impl VerificationContract {
             .get(&DataKey::Admin)
             .expect("Not initialized");
         admin.require_auth();
-        env.storage()
+        let key = DataKey::RevokedCredential(credential_hash.clone());
+        // Keep the original revocation time if revoked more than once.
+        let revoked_at: u64 = env
+            .storage()
             .persistent()
-            .set(&DataKey::RevokedCredential(credential_hash.clone()), &true);
+            .get(&key)
+            .unwrap_or(env.ledger().timestamp());
+        env.storage().persistent().set(&key, &revoked_at);
         env.events().publish(
             (symbol_short!("Verify"), symbol_short!("CredRev")),
-            credential_hash,
+            CredentialRevokedEventData {
+                credential_hash,
+                revoked_at,
+            },
         );
+    }
+
+    /// Ledger timestamp at which `credential_hash` was revoked, if ever.
+    pub fn get_revoked_at(env: Env, credential_hash: BytesN<32>) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RevokedCredential(credential_hash))
+    }
+
+    /// Time-aware revocation check: true only if the credential had been
+    /// revoked at or before `as_of_timestamp`. A credential checked at a time
+    /// before its revocation is reported as not revoked.
+    pub fn is_revoked(env: Env, credential_hash: BytesN<32>, as_of_timestamp: u64) -> bool {
+        match Self::get_revoked_at(env, credential_hash) {
+            Some(revoked_at) => as_of_timestamp >= revoked_at,
+            None => false,
+        }
     }
 
     pub fn authenticate_credentials(
@@ -303,7 +375,8 @@ impl VerificationContract {
         mentor: Address,
         credential_hash: BytesN<32>,
     ) -> bool {
-        if env.storage().persistent().get(&DataKey::RevokedCredential(credential_hash.clone())).unwrap_or(false) {
+        let now = env.ledger().timestamp();
+        if Self::is_revoked(env.clone(), credential_hash.clone(), now) {
             return false;
         }
         let rec: Option<VerificationRecord> = env
@@ -327,11 +400,10 @@ impl VerificationContract {
                 if now <= r.expiry {
                     return true;
                 }
-                // Within grace period window → verified (with grace flag)
-                let grace_period = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, u64>(&DataKey::GracePeriod)
+                // Within grace period window → verified (with grace flag).
+                // A governance/admin-set grace period applies to every
+                // record; otherwise the record's own snapshot is used.
+                let grace_period = Self::configured_grace_period(&env)
                     .unwrap_or(r.grace_period_secs);
                 let grace_expires = r.expiry.checked_add(grace_period).unwrap_or(u64::MAX);
                 now <= grace_expires
@@ -352,9 +424,9 @@ impl VerificationContract {
 
     /// Get detailed verification status including grace period info.
     pub fn get_verification_status(env: Env, mentor: Address) -> VerificationStatus {
-        let key = DataKey::Verification(mentor);
+        let key = DataKey::Verification(mentor.clone());
         let rec: Option<VerificationRecord> = env.storage().persistent().get(&key);
-        match rec {
+        let status = match &rec {
             None => VerificationStatus {
                 is_verified: false,
                 is_grace: false,
@@ -373,8 +445,46 @@ impl VerificationContract {
                     grace_expires_at: grace_expires,
                 }
             }
+        };
+
+        // Audit information accuracy on credential read (#1119)
+        let (total_claims, verified_claims, disinfo_flags) = match &rec {
+            Some(r) => {
+                let now = env.ledger().timestamp();
+                let grace_expires = r.expiry.checked_add(r.grace_period_secs).unwrap_or(u64::MAX);
+                if !r.is_active || now > grace_expires {
+                    (1u32, 0u32, 2u32)
+                } else if now > r.expiry {
+                    (1u32, 1u32, 1u32)
+                } else {
+                    (1u32, 1u32, 0u32)
+                }
+            }
+            None => (1u32, 0u32, 2u32),
+        };
+
+        let audit = audit_information_accuracy(total_claims, verified_claims, disinfo_flags);
+        if !audit.accuracy_verified || disinfo_flags > 0 {
+            let audit_key = DataKey::InformationAuditRecord(mentor.clone());
+            env.storage().persistent().set(&audit_key, &audit);
+
+            MetadataManipulationAlert {
+                category: symbol_short!("meta_alt"),
+                mentor: mentor.clone(),
+                disinformation_score: audit.disinformation_score,
+                timestamp: env.ledger().timestamp(),
+            }
+            .publish(&env);
         }
+
+        status
     }
+
+    pub fn get_information_audit_record(env: Env, mentor: Address) -> Option<InformationAuditRecord> {
+        let audit_key = DataKey::InformationAuditRecord(mentor);
+        env.storage().persistent().get(&audit_key)
+    }
+
 
     /// Renew a mentor's verification by setting a new expiry (admin only).
     ///
@@ -415,6 +525,10 @@ impl VerificationContract {
 
     /// Set the global grace period in seconds (admin only).
     /// Default: 7 days (604_800 seconds).
+    ///
+    /// Writes the same `VRF_GRACE` protocol parameter that governance
+    /// updates through `set_grace_period_param`, so there is a single source
+    /// of truth.
     pub fn set_grace_period(env: Env, grace_period_secs: u64) {
         let admin: Address = env
             .storage()
@@ -422,17 +536,38 @@ impl VerificationContract {
             .get(&DataKey::Admin)
             .expect("Not initialized");
         admin.require_auth();
-        env.storage()
+        env.storage().persistent().set(
+            &ParamKey::Param(key_verification_grace_period_secs()),
+            &(grace_period_secs as i128),
+        );
+    }
+
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        let admin: Address = env
+            .storage()
             .persistent()
-            .set(&DataKey::GracePeriod, &grace_period_secs);
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        admin.require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: update the verification grace period (seconds).
+    /// `caller` must hold `GOVERNANCE_ADMIN` in the configured RBAC contract.
+    pub fn set_grace_period_param(env: Env, caller: Address, grace_period_secs: u64) {
+        shared::params::set_param(
+            &env,
+            &caller,
+            &key_verification_grace_period_secs(),
+            grace_period_secs as i128,
+        );
     }
 
     /// Get the current global grace period in seconds.
     pub fn get_grace_period(env: Env) -> u64 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::GracePeriod)
-            .unwrap_or(DEFAULT_GRACE_PERIOD_SECS)
+        Self::grace_period_secs(&env)
     }
 
     // ─── Admission Criteria Validation & Access Pattern Monitoring ──────
@@ -858,6 +993,28 @@ impl VerificationContract {
     }
 }
 
+impl VerificationContract {
+    /// Grace period explicitly configured via governance or admin, if any.
+    ///
+    /// Reads the `VRF_GRACE` protocol parameter, falling back to the legacy
+    /// `DataKey::GracePeriod` value written by earlier contract versions.
+    fn configured_grace_period(env: &Env) -> Option<u64> {
+        let key = key_verification_grace_period_secs();
+        if env.storage().persistent().has(&ParamKey::Param(key.clone())) {
+            let secs = get_param(env, &key, DEFAULT_GRACE_PERIOD_SECS as i128);
+            return Some(if secs < 0 { DEFAULT_GRACE_PERIOD_SECS } else { secs as u64 });
+        }
+        env.storage()
+            .persistent()
+            .get::<DataKey, u64>(&DataKey::GracePeriod)
+    }
+
+    /// Effective grace period: configured value or `DEFAULT_GRACE_PERIOD_SECS`.
+    fn grace_period_secs(env: &Env) -> u64 {
+        Self::configured_grace_period(env).unwrap_or(DEFAULT_GRACE_PERIOD_SECS)
+    }
+}
+
 #[cfg(test)]
 mod test {
     extern crate std;
@@ -1243,5 +1400,299 @@ mod test {
         assert!(client.validate_external_reputation(&f.mentor, &platform, &1000u32));
         assert!(client.bridge_identity(&f.mentor, &platform, &ext_id));
     }
-}
 
+
+    #[test]
+    fn test_grace_period_boundary_before_expiry() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[3u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // At expiry - 1s (timestamp 999), should still be verified (not in grace)
+        f.env.ledger().set_timestamp(999);
+        let status = client.get_verification_status(&f.mentor);
+        assert!(status.is_verified);
+        assert!(!status.is_grace);
+    }
+
+    #[test]
+    fn test_grace_period_boundary_at_exact_expiry() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[4u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // At exact expiry (timestamp 1000), should still be verified (grace started)
+        f.env.ledger().set_timestamp(1000);
+        let status = client.get_verification_status(&f.mentor);
+        assert!(status.is_verified);
+        assert!(status.is_grace); // Now in grace period
+    }
+
+    #[test]
+    fn test_grace_period_boundary_within_grace() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[5u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // Within grace period: expiry + grace_period_secs - 1s
+        let grace_expires = expiry + DEFAULT_GRACE_PERIOD_SECS;
+        let test_time = grace_expires - 1;
+        f.env.ledger().set_timestamp(test_time);
+        
+        let status = client.get_verification_status(&f.mentor);
+        assert!(status.is_verified);
+        assert!(status.is_grace); // Still in grace
+    }
+
+    #[test]
+    fn test_grace_period_boundary_after_grace_expires() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[6u8; 32]);
+        
+        // Verify mentor with expiry at timestamp 1000
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+        
+        // After grace period expires: expiry + grace_period_secs
+        let grace_expires = expiry + DEFAULT_GRACE_PERIOD_SECS;
+        f.env.ledger().set_timestamp(grace_expires);
+        
+        let status = client.get_verification_status(&f.mentor);
+        assert!(!status.is_verified); // No longer verified
+        assert!(!status.is_grace);
+    }
+
+    #[test]
+    fn test_get_verification_status_creates_audit_record_for_manipulated_credential() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let credential_hash = soroban_sdk::BytesN::<32>::from_array(&f.env, &[7u8; 32]);
+        
+        let expiry = 1000u64;
+        f.env.ledger().set_timestamp(0);
+        client.verify_mentor(&f.mentor, &credential_hash, &expiry);
+
+        // Advance time past grace period so credential becomes expired/manipulated
+        let grace_expires = expiry + DEFAULT_GRACE_PERIOD_SECS;
+        f.env.ledger().set_timestamp(grace_expires + 100);
+
+        let status = client.get_verification_status(&f.mentor);
+        assert!(!status.is_verified);
+
+        let audit = client.get_information_audit_record(&f.mentor);
+        assert!(audit.is_some());
+        let record = audit.unwrap();
+        assert!(record.audited);
+        assert!(!record.accuracy_verified);
+    }
+
+    #[test]
+    fn test_verification_contract_client_trait() {
+        let f = TestFixture::setup();
+        let client = VerificationContractClient::new(&f.env, &f.contract);
+        assert!(!client.is_verified(&f.mentor));
+        let status = client.get_verification_status(&f.mentor);
+        assert!(!status.is_verified);
+    }
+
+    // ── #1558: certification authorities validated via interface registry ──
+
+    #[contracttype]
+    #[derive(Clone)]
+    enum MockRegistryKey {
+        Registered(Address, Symbol),
+    }
+
+    #[contract]
+    struct MockInterfaceRegistry;
+
+    #[contractimpl]
+    impl MockInterfaceRegistry {
+        pub fn register(env: Env, address: Address, interface: Symbol) {
+            env.storage()
+                .persistent()
+                .set(&MockRegistryKey::Registered(address, interface), &true);
+        }
+
+        pub fn verify(env: Env, address: Address, expected_interface: Symbol) -> bool {
+            env.storage()
+                .persistent()
+                .get(&MockRegistryKey::Registered(address, expected_interface))
+                .unwrap_or(false)
+        }
+    }
+
+    fn with_registry(f: &TestFixture) -> MockInterfaceRegistryClient<'_> {
+        let registry_id = f.env.register_contract(None, MockInterfaceRegistry);
+        f.client().set_interface_registry(&registry_id);
+        MockInterfaceRegistryClient::new(&f.env, &registry_id)
+    }
+
+    #[test]
+    fn test_register_authority_accepts_registry_listed_address() {
+        let f = TestFixture::setup();
+        let registry = with_registry(&f);
+        let authority = Address::generate(&f.env);
+        registry.register(&authority, &Symbol::new(&f.env, "certification_authority_v1"));
+
+        f.client().register_certification_authority(&authority, &8_000u32);
+        assert!(f.client().validate_certification_authority(&authority));
+    }
+
+    #[test]
+    fn test_register_authority_rejects_unregistered_address() {
+        let f = TestFixture::setup();
+        let _registry = with_registry(&f);
+        let authority = Address::generate(&f.env);
+
+        let res = f.client().try_register_certification_authority(&authority, &8_000u32);
+        assert_eq!(res, Err(Ok(Error::InvalidAuthority)));
+        assert!(!f.client().validate_certification_authority(&authority));
+    }
+
+    #[test]
+    fn test_register_authority_rejects_wrong_interface() {
+        let f = TestFixture::setup();
+        let registry = with_registry(&f);
+        let authority = Address::generate(&f.env);
+        registry.register(&authority, &Symbol::new(&f.env, "escrow_v1"));
+
+        let res = f.client().try_register_certification_authority(&authority, &8_000u32);
+        assert_eq!(res, Err(Ok(Error::InvalidAuthority)));
+    }
+
+    #[test]
+    fn test_register_authority_requires_registry() {
+        let f = TestFixture::setup();
+        let authority = Address::generate(&f.env);
+        let res = f.client().try_register_certification_authority(&authority, &8_000u32);
+        assert_eq!(res, Err(Ok(Error::InterfaceRegistryNotSet)));
+    }
+
+    // ── #1557: time-aware credential revocation ────────────────────────────
+
+    #[test]
+    fn test_revocation_stores_timestamp() {
+        let f = TestFixture::setup();
+        let hash = BytesN::<32>::from_array(&f.env, &[9u8; 32]);
+        assert_eq!(f.client().get_revoked_at(&hash), None);
+
+        f.env.ledger().set_timestamp(10_000);
+        f.client().revoke_credential(&hash);
+        assert_eq!(f.client().get_revoked_at(&hash), Some(10_000));
+
+        // Re-revoking later keeps the original revocation time.
+        f.env.ledger().set_timestamp(20_000);
+        f.client().revoke_credential(&hash);
+        assert_eq!(f.client().get_revoked_at(&hash), Some(10_000));
+    }
+
+    #[test]
+    fn test_is_revoked_is_time_aware() {
+        let f = TestFixture::setup();
+        let hash = BytesN::<32>::from_array(&f.env, &[9u8; 32]);
+        f.env.ledger().set_timestamp(10_000);
+        f.client().revoke_credential(&hash);
+
+        assert!(!f.client().is_revoked(&hash, &9_999)); // before revocation
+        assert!(f.client().is_revoked(&hash, &10_000)); // at revocation
+        assert!(f.client().is_revoked(&hash, &50_000)); // after revocation
+
+        let other = BytesN::<32>::from_array(&f.env, &[1u8; 32]);
+        assert!(!f.client().is_revoked(&other, &50_000));
+    }
+
+    #[test]
+    fn test_revoked_credential_fails_authentication_after_revocation() {
+        let f = TestFixture::setup();
+        let hash = BytesN::<32>::from_array(&f.env, &[9u8; 32]);
+        f.env.ledger().set_timestamp(1_000);
+        f.client().verify_mentor(&f.mentor, &hash, &100_000u64);
+        assert!(f.client().authenticate_credentials(&f.mentor, &hash));
+
+        f.env.ledger().set_timestamp(5_000);
+        f.client().revoke_credential(&hash);
+        assert!(!f.client().authenticate_credentials(&f.mentor, &hash));
+        // Historical check: the credential was valid before revocation.
+        assert!(!f.client().is_revoked(&hash, &1_000));
+    }
+
+    // ── #1559: governance-configurable grace period ────────────────────────
+
+    #[contract]
+    struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_grace_period_defaults_to_param_fallback() {
+        let f = TestFixture::setup();
+        assert_eq!(f.client().get_grace_period(), DEFAULT_GRACE_PERIOD_SECS);
+        assert_eq!(
+            shared::params::DEFAULT_VERIFICATION_GRACE_PERIOD_SECS as u64,
+            DEFAULT_GRACE_PERIOD_SECS
+        );
+    }
+
+    #[test]
+    fn test_governance_grace_period_update_changes_expiry_behaviour() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let rbac = f.env.register_contract(None, MockRbac);
+        let governance = Address::generate(&f.env);
+        client.init_protocol_params(&rbac);
+
+        let hash = BytesN::<32>::from_array(&f.env, &[3u8; 32]);
+        client.verify_mentor(&f.mentor, &hash, &5_000u64);
+
+        // Default 7-day grace: still verified 1 hour after expiry.
+        f.env.ledger().set_timestamp(5_000 + 3_600);
+        assert!(client.is_verified(&f.mentor));
+
+        // Governance shortens the grace period to 10 minutes.
+        client.set_grace_period_param(&governance, &600u64);
+        assert_eq!(client.get_grace_period(), 600);
+        assert!(!client.is_verified(&f.mentor));
+
+        f.env.ledger().set_timestamp(5_000 + 600);
+        assert!(client.is_verified(&f.mentor));
+        f.env.ledger().set_timestamp(5_000 + 601);
+        assert!(!client.is_verified(&f.mentor));
+    }
+
+    #[test]
+    fn test_new_verifications_snapshot_governance_grace_period() {
+        let f = TestFixture::setup();
+        let client = f.client();
+        let rbac = f.env.register_contract(None, MockRbac);
+        client.init_protocol_params(&rbac);
+        client.set_grace_period_param(&Address::generate(&f.env), &1_000u64);
+
+        let hash = BytesN::<32>::from_array(&f.env, &[4u8; 32]);
+        client.verify_mentor(&f.mentor, &hash, &5_000u64);
+        let status = client.get_verification_status(&f.mentor);
+        assert_eq!(status.grace_expires_at, 6_000);
+    }
+}

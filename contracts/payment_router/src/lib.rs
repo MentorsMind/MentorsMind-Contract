@@ -1,9 +1,24 @@
 #![no_std]
 
+use shared::mev_protection::{detect_atomic_arbitrage, enforce_protocol_isolation};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env, IntoVal,
-    Symbol, Val, Vec,
+    contract, contractimpl, contracterror, contracttype, panic_with_error, symbol_short, token,
+    Address, BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    /// Cross-chain MEV / atomic arbitrage detected — route rejected.
+    MevProtection = 1,
+    /// A large cross-chain payment requires an oracle for price validation.
+    OracleRequired = 2,
+}
 
 // Source chain constants
 pub const CHAIN_STELLAR: u32 = 0;
@@ -16,6 +31,9 @@ pub const CHAIN_BSC: u32 = 4;
 /// 500 bps = 5 %.  Bridged payments carry higher manipulation risk, so we
 /// use a tighter threshold than the oracle's own circuit breaker.
 pub const ORACLE_PRICE_DEVIATION_BPS: i128 = 500;
+
+/// Cross-chain payments above this amount require an oracle configuration.
+pub const ORACLE_REQUIRED_THRESHOLD: i128 = 10_000;
 
 #[derive(Clone)]
 #[contracttype]
@@ -75,6 +93,8 @@ pub enum DataKey {
     Timelock,
     Multisig,
     SupportedChains,
+    /// Per-caller interaction counter for MEV detection, keyed by (caller, ledger sequence).
+    MevInteractionCount(Address, u32),
 }
 
 // TTL constants (in ledgers; ~5 s/ledger → 1 000 000 ≈ 57 days)
@@ -165,6 +185,21 @@ impl PaymentRouter {
     }
 
     // -----------------------------------------------------------------------
+    // MEV Protection helpers
+    // -----------------------------------------------------------------------
+
+    /// Track how many times `caller` has interacted in the current ledger
+    /// sequence and return that count.  Stored in temporary storage so it
+    /// expires automatically after the ledger closes.
+    fn _track_mev_interaction(env: &Env, caller: &Address) -> u32 {
+        let key = DataKey::MevInteractionCount(caller.clone(), env.ledger().sequence());
+        let mut count: u32 = env.storage().temporary().get(&key).unwrap_or(0);
+        count += 1;
+        env.storage().temporary().set(&key, &count);
+        count
+    }
+
+    // -----------------------------------------------------------------------
     // Payment Routing
     // -----------------------------------------------------------------------
 
@@ -197,6 +232,20 @@ impl PaymentRouter {
             panic!("Token not approved for routing");
         }
 
+        // MEV protection: detect atomic arbitrage across chains and enforce
+        // protocol isolation before any further routing logic runs.
+        let interactions = Self::_track_mev_interaction(&env, &learner);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &learner,
+            interactions,
+            0,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
+        if !enforce_protocol_isolation(&mev_flag) {
+            panic!("MEV protection: atomic arbitrage detected — route rejected");
+        }
+
         // Verify the source transaction
         Self::verify_source_transaction(
             &env,
@@ -227,9 +276,13 @@ impl PaymentRouter {
         // Get config
         let config = Self::get_config(env.clone());
 
-        // Oracle price-manipulation check for cross-chain payments.
-        if let Some(ref oracle) = config.oracle_contract {
-            Self::validate_oracle_price(&env, oracle, &token);
+        // Large cross-chain payments must have oracle-backed price validation.
+        match config.oracle_contract {
+            Some(ref oracle) => Self::validate_oracle_price(&env, oracle, &token),
+            None if source_chain != CHAIN_STELLAR && amount > ORACLE_REQUIRED_THRESHOLD => {
+                panic_with_error!(&env, Error::OracleRequired);
+            }
+            None => {}
         }
 
         // Calculate fee and net amount
@@ -1223,6 +1276,50 @@ mod test {
     }
 
     #[test]
+    fn test_cross_chain_payment_at_or_below_oracle_threshold_needs_no_oracle() {
+        let fixture = IntegrationFixture::setup();
+        let learner = Address::generate(&fixture.env);
+        let mentor = Address::generate(&fixture.env);
+        let tx_hash = BytesN::from_array(&fixture.env, &[0x21u8; 32]);
+        fixture.mark_bridge_vaa_processed(&tx_hash);
+
+        let escrow_id = fixture.router_client.route_payment(
+            &CHAIN_ETHEREUM,
+            &tx_hash,
+            &learner,
+            &mentor,
+            &ORACLE_REQUIRED_THRESHOLD,
+            &fixture.token_client.address,
+        );
+
+        assert_eq!(escrow_id, 1);
+        assert_eq!(
+            fixture.router_client.get_route_details(&tx_hash).amount,
+            ORACLE_REQUIRED_THRESHOLD
+        );
+    }
+
+    #[test]
+    fn test_large_cross_chain_payment_requires_oracle() {
+        let fixture = IntegrationFixture::setup();
+        let learner = Address::generate(&fixture.env);
+        let mentor = Address::generate(&fixture.env);
+        let tx_hash = BytesN::from_array(&fixture.env, &[0x22u8; 32]);
+        fixture.mark_bridge_vaa_processed(&tx_hash);
+
+        let result = fixture.router_client.try_route_payment(
+            &CHAIN_ETHEREUM,
+            &tx_hash,
+            &learner,
+            &mentor,
+            &(ORACLE_REQUIRED_THRESHOLD + 1),
+            &fixture.token_client.address,
+        );
+
+        assert_eq!(result, Err(Ok(Error::OracleRequired)));
+    }
+
+    #[test]
     #[should_panic(expected = "Transaction already routed")]
     fn test_duplicate_routing_prevention() {
         let fixture = IntegrationFixture::setup();
@@ -1373,6 +1470,63 @@ mod test {
             &learner,
             &mentor,
             &1000,
+            &fixture.token_client.address,
+        );
+    }
+
+    // =========================================================================
+    // MEV Protection Tests
+    // =========================================================================
+
+    /// A learner that routes 5 payments in the same ledger sequence triggers
+    /// the atomic-arbitrage detector (risk_score = 90 ≥ threshold of 75) and
+    /// the 6th attempt must be rejected with the MEV protection panic.
+    ///
+    /// detect_atomic_arbitrage thresholds (shared::mev_protection):
+    ///   interactions >= 3  → is_arbitrage = true  (+50 risk)
+    ///   interactions >= 5  → is_sandwich  = true  (+40 risk)
+    ///   total risk = 90 ≥ MEV_ARBITRAGE_RISK_THRESHOLD (75) → blocked
+    #[test]
+    #[should_panic(expected = "MEV protection: atomic arbitrage detected")]
+    fn test_mev_protection_fires_for_suspicious_routing_pattern() {
+        let fixture = IntegrationFixture::setup();
+        let learner = Address::generate(&fixture.env);
+        let mentor = Address::generate(&fixture.env);
+
+        // Fund the learner generously so balance is never the blocker.
+        fixture.fund_learner(&learner, 100_000);
+
+        // Route 5 payments in the SAME ledger sequence.  Each call increments
+        // the per-(caller, sequence) interaction counter.  After 5 calls the
+        // counter reaches 5, making is_sandwich = true and risk_score = 90.
+        // The 6th call therefore hits enforce_protocol_isolation → false.
+        for i in 0u8..5 {
+            // Each hash must be unique to avoid the "already routed" guard.
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0] = i + 0xA0;
+            let tx_hash = BytesN::from_array(&fixture.env, &hash_bytes);
+
+            fixture.router_client.route_payment(
+                &CHAIN_STELLAR,
+                &tx_hash,
+                &learner,
+                &mentor,
+                &100,
+                &fixture.token_client.address,
+            );
+        }
+
+        // The 6th attempt: interaction count reaches 6, sandwich flag still
+        // true, risk_score = 90 — MEV protection must fire here.
+        let mut final_hash = [0u8; 32];
+        final_hash[0] = 0xFF;
+        let tx_hash_final = BytesN::from_array(&fixture.env, &final_hash);
+        fixture.router_client.route_payment(
+            &CHAIN_STELLAR,
+            &tx_hash_final,
+            &learner,
+            &mentor,
+            &100,
             &fixture.token_client.address,
         );
     }

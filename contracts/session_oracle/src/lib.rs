@@ -1,6 +1,7 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol, Vec};
+use shared::pagination::{Pagination, MAX_PAGE_SIZE};
 
 const EXPIRY_GRACE_SECS: u64 = 48 * 60 * 60;
 const DISPUTE_WINDOW_SECS: u64 = 48 * 60 * 60;
@@ -37,6 +38,8 @@ pub enum DataKey {
     NamespaceRoot,
     Admin,
     Session(Symbol),
+    SessionCount,
+    SessionIndex(u32),
 }
 
 #[contracterror]
@@ -98,6 +101,20 @@ impl SessionOracleContract {
             state: SessionState::Pending,
         };
         env.storage().persistent().set(&key, &record);
+
+        // Maintain sequential index
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SessionCount)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SessionIndex(count), &session_id);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SessionCount, &(count + 1));
+
         env.events().publish(
             (Symbol::new(&env, "session_registered"), session_id),
             escrow_id,
@@ -234,6 +251,65 @@ impl SessionOracleContract {
             .ok_or(Error::SessionNotFound)
     }
 
+    pub fn get_session_count(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SessionCount)
+            .unwrap_or(0)
+    }
+
+    /// Return one page of session ids from the global `SessionIndex`.
+    ///
+    /// The index is append-only, so it is never iterated in full: the window
+    /// is resolved with the shared `Pagination` helper and `limit` is clamped
+    /// to `MAX_PAGE_SIZE`. Page until the returned vector is empty or
+    /// `offset >= get_session_count()`.
+    pub fn get_sessions_page(env: Env, offset: u32, limit: u32) -> Vec<Symbol> {
+        let mut result = Vec::new(&env);
+        for i in Self::page_range(&env, offset, limit) {
+            if let Some(session_id) = Self::index_entry(&env, i) {
+                result.push_back(session_id);
+            }
+        }
+        result
+    }
+
+    /// Return one page of full session records from the global
+    /// `SessionIndex`, bounded by `Pagination` exactly like
+    /// `get_sessions_page`.
+    pub fn get_session_records_page(env: Env, offset: u32, limit: u32) -> Vec<OracleSession> {
+        let mut result = Vec::new(&env);
+        for i in Self::page_range(&env, offset, limit) {
+            if let Some(session_id) = Self::index_entry(&env, i) {
+                if let Some(record) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, OracleSession>(&DataKey::Session(session_id))
+                {
+                    result.push_back(record);
+                }
+            }
+        }
+        result
+    }
+
+    /// Maximum number of entries a single page query will return.
+    pub fn max_page_size(_env: Env) -> u32 {
+        MAX_PAGE_SIZE
+    }
+
+    fn page_range(env: &Env, offset: u32, limit: u32) -> core::ops::Range<u32> {
+        let total = Self::get_session_count(env.clone());
+        let (start, end) = Pagination::bounds(total, offset, limit);
+        start..end
+    }
+
+    fn index_entry(env: &Env, i: u32) -> Option<Symbol> {
+        env.storage()
+            .persistent()
+            .get::<DataKey, Symbol>(&DataKey::SessionIndex(i))
+    }
+
     fn require_admin(env: &Env, admin: &Address) -> Result<(), Error> {
         admin.require_auth();
         let stored_admin: Address = env
@@ -250,8 +326,11 @@ impl SessionOracleContract {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use soroban_sdk::testutils::{Address as _, Ledger};
+    use std::format;
 
     #[test]
     fn dual_confirmation_completes_session() {
@@ -354,5 +433,107 @@ mod tests {
 
         let session = client.get_session(&session_id);
         assert_eq!(session.state, SessionState::Disputed);
+    }
+
+    #[test]
+    fn test_session_pagination() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        let contract_id = env.register_contract(None, SessionOracleContract);
+        let client = SessionOracleContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let mentor = Address::generate(&env);
+        let learner = Address::generate(&env);
+
+        client.initialize(&admin);
+
+        // Register 5 sessions
+        for i in 0..5 {
+            let session_id = Symbol::new(&env, &format!("sess_{}", i));
+            client.register_session(&admin, &session_id, &mentor, &learner, &(i as u64), &5_000);
+        }
+
+        // Test get_session_count
+        assert_eq!(client.get_session_count(), 5);
+
+        // Test first page
+        let page1 = client.get_sessions_page(&0, &2);
+        assert_eq!(page1.len(), 2);
+
+        // Test second page
+        let page2 = client.get_sessions_page(&2, &2);
+        assert_eq!(page2.len(), 2);
+
+        // Test third page (partial)
+        let page3 = client.get_sessions_page(&4, &2);
+        assert_eq!(page3.len(), 1);
+
+        // Test out-of-bounds offset
+        let empty = client.get_sessions_page(&10, &2);
+        assert_eq!(empty.len(), 0);
+
+        // Test limit clamped to MAX_PAGE_SIZE
+        let large_page = client.get_sessions_page(&0, &1000);
+        assert!(large_page.len() <= MAX_PAGE_SIZE);
+    }
+
+    #[test]
+    fn test_many_sessions_paged_correctly() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().budget().reset_unlimited();
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
+
+        let contract_id = env.register_contract(None, SessionOracleContract);
+        let client = SessionOracleContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let mentor = Address::generate(&env);
+        let learner = Address::generate(&env);
+        client.initialize(&admin);
+
+        let total: u32 = 125;
+        for i in 0..total {
+            let session_id = Symbol::new(&env, &format!("s_{}", i));
+            client.register_session(&admin, &session_id, &mentor, &learner, &(i as u64), &5_000);
+        }
+        assert_eq!(client.get_session_count(), total);
+        assert_eq!(client.max_page_size(), MAX_PAGE_SIZE);
+
+        // Walk the whole index page by page; every page is capped and the
+        // concatenation reproduces registration order exactly once.
+        let mut offset = 0u32;
+        let mut seen = 0u32;
+        let mut pages = 0u32;
+        loop {
+            let page = client.get_sessions_page(&offset, &MAX_PAGE_SIZE);
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.len() <= MAX_PAGE_SIZE);
+            for (j, id) in page.iter().enumerate() {
+                let expected = Symbol::new(&env, &format!("s_{}", offset + j as u32));
+                assert_eq!(id, expected);
+            }
+            seen += page.len();
+            offset += page.len();
+            pages += 1;
+        }
+        assert_eq!(seen, total);
+        assert_eq!(pages, 3); // 50 + 50 + 25
+
+        // Oversized limits are clamped to MAX_PAGE_SIZE.
+        assert_eq!(client.get_sessions_page(&0, &u32::MAX).len(), MAX_PAGE_SIZE);
+
+        // Record pages follow the same window and carry full session data.
+        let records = client.get_session_records_page(&100, &MAX_PAGE_SIZE);
+        assert_eq!(records.len(), 25);
+        assert_eq!(records.get(0).unwrap().escrow_id, 100);
+        assert_eq!(records.get(24).unwrap().escrow_id, 124);
+        assert_eq!(records.get(0).unwrap().state, SessionState::Pending);
+
+        // Past the end → empty page, no panic.
+        assert_eq!(client.get_session_records_page(&total, &10).len(), 0);
     }
 }

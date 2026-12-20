@@ -2,7 +2,7 @@
 
 use mentorminds_escrow::{EscrowContract, EscrowContractClient, EscrowStatus};
 use shared::{
-    RollbackJustification, RollbackScope, ROLLBACK_COMMUNITY_REVIEW_SECS,
+    GasEstimate, RollbackJustification, RollbackScope, ROLLBACK_COMMUNITY_REVIEW_SECS,
     ROLLBACK_MAX_WINDOW_SECS,
 };
 use soroban_sdk::{
@@ -88,6 +88,9 @@ impl TestFixture {
     fn token(&self) -> TokenClient<'_> {
         TokenClient::new(&self.env, &self.token_address)
     }
+    /// Asset admin client for minting extra balance mid-test. It is in use (see
+    /// `test_three_failures_then_emergency_release_succeeds`), so the
+    /// `dead_code` suppression below is no longer needed.
     #[allow(dead_code)]
     fn sac(&self) -> StellarAssetClient<'_> {
         StellarAssetClient::new(&self.env, &self.token_address)
@@ -544,17 +547,12 @@ fn test_estimate_release_escrow_cost_within_tolerance_of_actual() {
     f.client().release_funds(&f.learner, &id);
     let actual = f.env.budget().cpu_instruction_cost();
 
-    let diff = if actual > estimate.base_instructions {
-        actual - estimate.base_instructions
-    } else {
-        estimate.base_instructions - actual
-    };
-    let tolerance = actual / 5;
     assert!(
-        diff <= tolerance,
-        "estimate {} vs actual {} exceeds 20% tolerance",
+        GasEstimate::is_accurate(estimate.base_instructions, actual),
+        "estimate {} vs actual {} exceeds {} bps tolerance",
         estimate.base_instructions,
-        actual
+        actual,
+        GasEstimate::DEFAULT_TOLERANCE_BPS
     );
 }
 
@@ -1018,6 +1016,21 @@ fn test_emergency_rollback_ready_after_full_authorization() {
     assert!(preserved_logs >= 1);
     assert_eq!(preserved_audits, 0);
 }
+
+#[test]
+#[should_panic]
+fn test_create_escrow_duplicate_session_id_rejected() {
+    let f = TestFixture::setup_with_fee(0);
+    let session_time = f.env.ledger().timestamp() + 3600;
+    let session_id = "REPLAY_SESS_1";
+
+    // First escrow creation with session_id succeeds
+    f.create_escrow_at(1_000, session_time, session_id);
+
+    // Second escrow creation with same session_id must fail (Error::DuplicateEntry)
+    f.create_escrow_at(1_000, session_time, session_id);
+}
+
 
 // =======================================================================
 // Test Mock Contracts

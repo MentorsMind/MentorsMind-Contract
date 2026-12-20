@@ -1,0 +1,10 @@
+# Keeps GitHub Actions pins in .github/workflows up to date.
+# security-regression.yml (and others) pin actions by commit SHA; Dependabot
+# will open PRs that bump these SHAs when new releases are published.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

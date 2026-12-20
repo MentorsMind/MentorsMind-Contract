@@ -11,6 +11,8 @@ use shared::{
     contain_data_breach, detect_cross_session_leak,
     CrossSessionLeakResult, DataBreachContainment,
     trigger_rollback, execute_with_recovery, RecoveryState, RollbackProtector,
+    // pagination
+    Pagination, MAX_PAGE_SIZE,
 };
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
@@ -23,6 +25,7 @@ use soroban_sdk::{
 pub enum Error {
     AccessDenied = 1,
     NotFound = 2,
+    InvalidExpiry = 3,
 }
 
 #[contracttype]
@@ -59,6 +62,14 @@ pub enum DataKey {
     Rbac,
     Kyc(Address),
     KycExpiryAlert(Address),
+    /// Set once when an expired record is first observed as expired.
+    KycExpiredNotified(Address),
+    /// Index for efficient KYC expiry queries: (expiry_timestamp, user_address) -> true
+    ExpiryIndex(u64, Address),
+    /// Registry of all users who have KYC records for efficient iteration
+    UserRegistry,
+    /// Count of users in the registry
+    UserCount,
     /// Subject-granted consent for a purpose (privacy protection, #data-access-control).
     Consent(Address, Symbol),
     /// Timestamps of `accessor` reading `subject`'s data, for exploitation monitoring.
@@ -85,14 +96,19 @@ pub enum DataKey {
     CrossPlatformIdentity(Address, Symbol),
     /// Fraud alerts logged for a user.
     FraudAlertLog(Address),
+    /// Whether a KycExpired event has been emitted for the current record.
+    KycExpiredEmitted(Address),
 }
 
 /// Maximum length of the rolling per-(accessor,subject) access log kept for
-/// exploitation scoring.
-const ACCESS_LOG_CAP: u32 = 20;
+/// exploitation scoring. Capped at 100 to bound storage.
+const MAX_ACCESS_LOG_ENTRIES: u32 = 100;
 
 /// Alerts are raised once expiry is within this window (30 days).
 const EXPIRY_ALERT_WINDOW: u64 = 30 * 24 * 60 * 60;
+
+/// Maximum batch size for batch operations.
+const MAX_BATCH: u32 = 100;
 
 #[contractclient(name = "RbacContractClient")]
 pub trait RbacContractTrait {
@@ -110,11 +126,56 @@ impl KycRegistry {
             panic!("Already initialized");
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().persistent().set(&DataKey::UserCount, &0u32);
     }
 
     pub fn set_rbac_contract(env: Env, admin: Address, rbac: Address) {
         Self::require_admin(&env, &admin);
         env.storage().instance().set(&DataKey::Rbac, &rbac);
+    }
+
+    /// Set the KYC level for a user. Admin only.
+    fn upsert_kyc(
+        env: &Env,
+        user: &Address,
+        level: KycLevel,
+        expiry: u64,
+        provider_hash: BytesN<32>,
+    ) {
+        let now = env.ledger().timestamp();
+        if expiry <= now {
+            panic!("KYC expiry must be in the future");
+        }
+
+        if let Some(old_record) = env.storage().persistent().get::<_, KycRecord>(&DataKey::Kyc(user.clone())) {
+            env.storage().persistent().remove(&DataKey::ExpiryIndex(old_record.expiry, user.clone()));
+        }
+
+        Self::add_user_to_registry(env, user);
+
+        let record = KycRecord {
+            level,
+            expiry,
+            kyc_provider_hash: provider_hash,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Kyc(user.clone()), &record);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::KycExpiredNotified(user.clone()));
+
+        // Add new expiry index entry
+        env.storage()
+            .persistent()
+            .set(&DataKey::ExpiryIndex(expiry, user.clone()), &true);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::KycExpiryAlert(user.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::KycExpiredEmitted(user.clone()));
     }
 
     /// Set the KYC level for a user. Admin only.
@@ -127,41 +188,29 @@ impl KycRegistry {
         provider_hash: BytesN<32>,
     ) {
         Self::require_operator(&env, &operator);
-
-        let now = env.ledger().timestamp();
-        if expiry <= now {
-            panic!("KYC expiry must be in the future");
-        }
-
-        let record = KycRecord {
-            level,
-            expiry,
-            kyc_provider_hash: provider_hash,
-        };
-
-        env.storage()
-            .persistent()
-            .set(&DataKey::Kyc(user.clone()), &record);
-
+        Self::upsert_kyc(&env, &user, level, expiry, provider_hash);
         env.events()
-            .publish((symbol_short!("kyc_set"), user), record.level);
+            .publish((symbol_short!("kyc_set"), user), level);
     }
 
-    /// Batch set KYC levels for multiple institutional users (Issue #754).
-    /// Operator only. Validates all expiries in the batch before mutating state.
-    pub fn batch_set_kyc_level(env: Env, operator: Address, entries: Vec<KycBatchEntry>) {
+    /// Batch set KYC levels for multiple institutional users.
+    /// Operator only. Processes valid entries and returns per-entry success flags.
+    pub fn batch_set_kyc_level(env: Env, operator: Address, entries: Vec<KycBatchEntry>) -> Vec<bool> {
         Self::require_operator(&env, &operator);
         let now = env.ledger().timestamp();
+        let mut results = Vec::new(&env);
+        let mut success_count: u32 = 0;
 
-        // Validate all entries first (fail-fast batch rule)
         for entry in entries.iter() {
             if entry.expiry <= now {
-                panic!("KYC expiry must be in the future");
+                results.push_back(false);
+                env.events().publish(
+                    (symbol_short!("kyc_err"), entry.user.clone()),
+                    (symbol_short!("bad_exp"),),
+                );
+                continue;
             }
-        }
 
-        let count = entries.len();
-        for entry in entries.iter() {
             let record = KycRecord {
                 level: entry.level,
                 expiry: entry.expiry,
@@ -171,10 +220,75 @@ impl KycRegistry {
             env.storage()
                 .persistent()
                 .set(&DataKey::Kyc(entry.user.clone()), &record);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::KycExpiredNotified(entry.user.clone()));
+
+            // Add new expiry index entry
+            env.storage()
+                .persistent()
+                .set(&DataKey::ExpiryIndex(entry.expiry, entry.user.clone()), &true);
         }
 
         env.events()
-            .publish((symbol_short!("kyc_btch"), operator), count);
+            .publish((symbol_short!("kyc_btch"), operator), success_count);
+        results
+    }
+
+    /// Update KYC records one entry at a time, returning a result per entry.
+    /// An invalid entry is skipped without rolling back the valid entries.
+    pub fn batch_update_kyc(
+        env: Env,
+        operator: Address,
+        entries: Vec<KycBatchEntry>,
+    ) -> Vec<Result<(), Error>> {
+        Self::require_operator(&env, &operator);
+        let now = env.ledger().timestamp();
+        let mut results = Vec::new(&env);
+
+        for entry in entries.iter() {
+            if entry.expiry <= now {
+                env.events().publish(
+                    (symbol_short!("kyc_berr"), entry.user.clone()),
+                    Error::InvalidExpiry as u32,
+                );
+                results.push_back(Err(Error::InvalidExpiry));
+                continue;
+            }
+
+            if let Some(old_record) = env
+                .storage()
+                .persistent()
+                .get::<_, KycRecord>(&DataKey::Kyc(entry.user.clone()))
+            {
+                env.storage().persistent().remove(&DataKey::ExpiryIndex(
+                    old_record.expiry,
+                    entry.user.clone(),
+                ));
+            } else {
+                Self::add_user_to_registry(&env, &entry.user);
+            }
+
+            let record = KycRecord {
+                level: entry.level,
+                expiry: entry.expiry,
+                kyc_provider_hash: entry.provider_hash,
+            };
+            env.storage()
+                .persistent()
+                .set(&DataKey::Kyc(entry.user.clone()), &record);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::KycExpiredNotified(entry.user.clone()));
+            env.storage()
+                .persistent()
+                .set(&DataKey::ExpiryIndex(entry.expiry, entry.user.clone()), &true);
+            env.events()
+                .publish((symbol_short!("kyc_set"), entry.user.clone()), entry.level);
+            results.push_back(Ok(()));
+        }
+
+        results
     }
 
     /// Get the KYC level for a user. Returns None if expired or not found.
@@ -183,10 +297,21 @@ impl KycRegistry {
         match env
             .storage()
             .persistent()
-            .get::<_, KycRecord>(&DataKey::Kyc(user))
+            .get::<_, KycRecord>(&DataKey::Kyc(user.clone()))
         {
             Some(record) => {
-                if env.ledger().timestamp() > record.expiry {
+                if record.expiry <= env.ledger().timestamp() {
+                    let notified_key = DataKey::KycExpiredNotified(user.clone());
+                    if !env
+                        .storage()
+                        .persistent()
+                        .get::<_, bool>(&notified_key)
+                        .unwrap_or(false)
+                    {
+                        env.storage().persistent().set(&notified_key, &true);
+                        env.events()
+                            .publish((Symbol::new(&env, "KycExpired"), user.clone()), ());
+                    }
                     KycLevel::None
                 } else {
                     record.level
@@ -202,6 +327,36 @@ impl KycRegistry {
             .persistent()
             .get::<_, KycRecord>(&DataKey::Kyc(user))
             .map(|record| record.expiry)
+    }
+
+    /// Get addresses whose KYC is expiring before the given timestamp, with pagination.
+    /// Returns a list of addresses where KycRecord.expiry <= before_timestamp.
+    /// Limit is clamped to MAX_PAGE_SIZE for performance.
+    pub fn get_expiring_kyc(env: Env, before_timestamp: u64, offset: u32, limit: u32) -> Vec<Address> {
+        let mut results = Vec::new(&env);
+        let clamped_limit = if limit == 0 { 1 } else { limit.min(MAX_PAGE_SIZE) };
+        
+        // Get the list of all users from the registry
+        let user_registry_key = DataKey::UserRegistry;
+        let all_users: Vec<Address> = env.storage().persistent().get(&user_registry_key).unwrap_or(Vec::new(&env));
+        
+        let total_users = all_users.len() as u32;
+        let (start, end) = Pagination::new(offset, clamped_limit).bounds(total_users);
+        
+        // Iterate through users in the pagination range
+        for i in start..end {
+            if let Some(user_addr) = all_users.get(i) {
+                // Check if user still has a KYC record (they might have been revoked)
+                if let Some(kyc_record) = env.storage().persistent().get::<_, KycRecord>(&DataKey::Kyc(user_addr.clone())) {
+                    // Check if the KYC record is expiring
+                    if kyc_record.expiry <= before_timestamp {
+                        results.push_back(user_addr.clone());
+                    }
+                }
+            }
+        }
+        
+        results
     }
 
     /// Read a subject's KYC record enforcing consent and need-to-know minimization.
@@ -269,18 +424,20 @@ impl KycRegistry {
         new_expiry: u64,
     ) {
         Self::require_operator(&env, &operator);
-
-        let now = env.ledger().timestamp();
-        if new_expiry <= now {
-            panic!("KYC expiry must be in the future");
-        }
-
-        let provider_hash = env
+        let previous_record = env
             .storage()
             .persistent()
-            .get::<_, KycRecord>(&DataKey::Kyc(user.clone()))
-            .map(|record| record.kyc_provider_hash)
+            .get::<_, KycRecord>(&DataKey::Kyc(user.clone()));
+        let provider_hash = previous_record
+            .as_ref()
+            .map(|record| record.kyc_provider_hash.clone())
             .unwrap_or_else(|| BytesN::from_array(&env, &[0; 32]));
+
+        if let Some(record) = previous_record {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ExpiryIndex(record.expiry, user.clone()));
+        }
 
         let record = KycRecord {
             level: new_level,
@@ -294,9 +451,17 @@ impl KycRegistry {
         env.storage()
             .persistent()
             .remove(&DataKey::KycExpiryAlert(user.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::KycExpiredNotified(user.clone()));
+
+        // Add new expiry index entry
+        env.storage()
+            .persistent()
+            .set(&DataKey::ExpiryIndex(new_expiry, user.clone()), &true);
 
         env.events()
-            .publish((symbol_short!("kyc_renew"), user), (record.level, new_expiry));
+            .publish((symbol_short!("kyc_renew"), user), (new_level, new_expiry));
     }
 
     /// Check whether a user's KYC is within the 30-day pre-expiry alert window
@@ -341,14 +506,53 @@ impl KycRegistry {
     pub fn revoke_kyc(env: Env, operator: Address, user: Address) {
         Self::require_operator(&env, &operator);
 
+        // Remove old expiry index entry if it exists
+        if let Some(old_record) = env.storage().persistent().get::<_, KycRecord>(&DataKey::Kyc(user.clone())) {
+            env.storage().persistent().remove(&DataKey::ExpiryIndex(old_record.expiry, user.clone()));
+        }
+
         env.storage()
             .persistent()
             .remove(&DataKey::Kyc(user.clone()));
         env.storage()
             .persistent()
             .remove(&DataKey::KycExpiryAlert(user.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::KycExpiredNotified(user.clone()));
+
+        // Note: We don't remove from UserRegistry to avoid registry compaction
+        Self::remove_user_from_registry(&env, &user);
 
         env.events().publish((symbol_short!("kyc_rvk"), user), ());
+    }
+
+    /// Batch revoke KYC for multiple users in a single transaction (Issue #1048).
+    /// Operator only. Batch size is capped at MAX_BATCH = 100.
+    /// Each revoked record emits a revocation event.
+    pub fn batch_revoke_kyc(env: Env, operator: Address, users: Vec<Address>) {
+        Self::require_operator(&env, &operator);
+
+        let batch_size = users.len();
+        if batch_size > MAX_BATCH as usize {
+            panic!("Batch size exceeds maximum of {}", MAX_BATCH);
+        }
+
+        for user in users.iter() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Kyc(user.clone()));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::KycExpiryAlert(user.clone()));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::KycExpiredNotified(user.clone()));
+            env.events().publish((symbol_short!("kyc_rvk"), user.clone()), ());
+        }
+
+        env.events()
+            .publish((symbol_short!("kyc_brvk"), operator), batch_size as u32);
     }
 
     /// Grant or update a subject's consent for `purpose`, scoping exactly
@@ -427,7 +631,7 @@ impl KycRegistry {
         let log_key = DataKey::AccessLog(accessor, subject.clone());
         let mut log: Vec<u64> = env.storage().persistent().get(&log_key).unwrap_or(Vec::new(&env));
         log.push_back(now);
-        while log.len() > ACCESS_LOG_CAP {
+        while log.len() as u32 > MAX_ACCESS_LOG_ENTRIES {
             log.remove(0);
         }
         env.storage().persistent().set(&log_key, &log);
@@ -569,7 +773,7 @@ impl KycRegistry {
             let log_key = DataKey::LearnerLeakLog(subject.clone());
             let mut log: Vec<u64> = env.storage().persistent().get(&log_key).unwrap_or(Vec::new(&env));
             log.push_back(env.ledger().timestamp());
-            while log.len() > ACCESS_LOG_CAP {
+            while log.len() as u32 > MAX_ACCESS_LOG_ENTRIES {
                 log.remove(0);
             }
             env.storage().persistent().set(&log_key, &log);
@@ -638,6 +842,32 @@ impl KycRegistry {
         {
             panic!("KYC_OPERATOR role required");
         }
+    }
+
+    /// Add a user to the registry if not already present
+    fn add_user_to_registry(env: &Env, user: &Address) {
+        let user_registry_key = DataKey::UserRegistry;
+        let mut users: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&user_registry_key)
+            .unwrap_or(Vec::new(env));
+        if users.contains(user) {
+            return;
+        }
+
+        let user_count: u32 = env.storage().persistent().get(&DataKey::UserCount).unwrap_or(0);
+        users.push_back(user.clone());
+        env.storage().persistent().set(&user_registry_key, &users);
+        env.storage().persistent().set(&DataKey::UserCount, &(user_count + 1));
+    }
+
+    /// Remove a user from the registry (called when KYC is revoked)
+    fn remove_user_from_registry(env: &Env, _user: &Address) {
+        // For simplicity, we don't actually remove from the registry
+        // This avoids the complexity of compacting the registry
+        // In production, you'd want a more sophisticated approach
+        // The get_expiring_kyc function will skip users without KYC records
     }
 
     // ─── Onboarding Fairness & Barrier Gaming Protection ───────────────

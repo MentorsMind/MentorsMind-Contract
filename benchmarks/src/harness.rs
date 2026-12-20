@@ -70,11 +70,15 @@ pub struct CostSnapshot {
 ///   - `env.budget().cpu_instruction_cost()` returns the CPU instructions consumed.
 ///   - `env.budget().memory_bytes()` returns the memory bytes consumed (when
 ///     available; falls back to 0 on older SDK versions).
+#[allow(deprecated)] // Env::budget() is deprecated in favour of cost_estimate().budget()
 pub fn measure<F: FnOnce()>(env: &Env, f: F) -> CostSnapshot {
-    env.budget().reset_default();
+    // Reset counters and lift the budget ceiling so heavy benchmark
+    // operations (contract uploads/deployments) don't abort mid-measurement.
+    // The consumed CPU/memory counters still reflect the real cost.
+    env.budget().reset_unlimited();
     f();
     let cpu = env.budget().cpu_instruction_cost();
-    let mem = env.budget().memory_bytes();
+    let mem = env.budget().memory_bytes_cost();
     CostSnapshot {
         cpu_instructions: cpu,
         mem_bytes: mem,
@@ -106,7 +110,7 @@ pub fn wasm_size(crate_name: &str) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Fraction increase above which a metric is a regression (10 %).
-const REGRESSION_THRESHOLD: f64 = 0.10;
+const REGRESSION_THRESHOLD: f64 = 0.05;
 /// WASM size alert threshold: 64 KB.
 const WASM_ALERT_BYTES: u64 = 64 * 1024;
 
@@ -170,7 +174,7 @@ pub fn check_regressions(results: &[BenchResult], baseline_path: &Path) -> Vec<R
                 result.contract, result.entry_point, result.wasm_bytes
             );
         }
-        // Also apply 10 % regression gate to WASM size if we have a baseline
+        // Also apply 5 % regression gate to WASM size if we have a baseline
         if b.wasm_bytes > 0 {
             check_metric(
                 result,
@@ -233,7 +237,7 @@ pub struct GasAccuracyResult {
     pub cpu_error_pct: f64,
     /// Relative error between actual and estimated memory, as a percentage.
     pub mem_error_pct: f64,
-    /// Whether the estimate is within the default tolerance (20%).
+    /// Whether the estimate is within the shared default tolerance (10%).
     pub passes_tolerance: bool,
 }
 
@@ -261,7 +265,7 @@ impl GasAccuracyResult {
         } else {
             0.0
         };
-        let passes_tolerance = cpu_error_pct <= 20.0;
+        let passes_tolerance = shared::GasEstimate::is_accurate(estimated_cpu, actual_cpu);
         Self {
             contract: contract.into(),
             operation: operation.into(),
@@ -283,7 +287,8 @@ pub fn check_gas_accuracy(results: &[GasAccuracyResult]) -> Vec<&GasAccuracyResu
 
 /// Write gas accuracy results to `benchmarks/results/gas_accuracy.json`.
 pub fn write_gas_accuracy_report(results: &[GasAccuracyResult]) {
-    extern crate std;
+extern crate std;
+
     use std::fs;
     let dir = "benchmarks/results";
     let _ = fs::create_dir_all(dir);
@@ -313,7 +318,7 @@ pub fn print_gas_accuracy(results: &[GasAccuracyResult]) {
     }
     let failures = check_gas_accuracy(results);
     if !failures.is_empty() {
-        eprintln!("\n❌  {} estimate(s) exceeded 20% tolerance:", failures.len());
+        eprintln!("\n❌  {} estimate(s) exceeded 10% tolerance:", failures.len());
         for r in failures {
             eprintln!(
                 "  [{}/{}] estimated={} actual={} error={:.1}%",

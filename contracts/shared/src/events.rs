@@ -29,10 +29,16 @@
 ///
 /// # Adding New Events
 ///
-/// 1. Add a variant to the appropriate `*Event` enum below.
-/// 2. Implement the `event_type_symbol` arm in `impl EventType`.
-/// 3. Add an entry to `events_schema.json` at the workspace root.
-/// 4. If this is a breaking payload change, increment `EVENT_SCHEMA_VERSION`.
+/// 1. Add an `evt_*` helper under the matching `// --- <contract> ---`
+///    section below. The first word of the section header must be the
+///    contract symbol (the key used under `contracts` in the schema).
+/// 2. Add an entry to `events_schema.json` at the workspace root under
+///    `contracts.<contract>.events.<event_type>`.
+/// 3. If this is a breaking payload change, increment `EVENT_SCHEMA_VERSION`.
+///
+/// CI (`.github/workflows/events-schema-check.yml`) runs
+/// `scripts/check_events_schema.py`, which fails if any `evt_*` symbol
+/// here is missing from `events_schema.json`.
 #[allow(dead_code)]
 
 use soroban_sdk::{contracttype, Address, Env, IntoVal, Symbol, Val};
@@ -60,10 +66,6 @@ pub fn emit<D: IntoVal<Env, Val>>(
 ) {
     env.events()
         .publish((contract, EVENT_SCHEMA_VERSION, event_type), data);
-    env.events().publish(
-        (contract, EVENT_SCHEMA_VERSION, event_type),
-        data,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +126,15 @@ pub struct AdminChangeAcceptedEvent {
     pub contract: Address,
     pub old_admin: Address,
     pub new_admin: Address,
+}
+
+/// Admin change cancelled event.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminChangeCancelledEvent {
+    pub contract: Address,
+    pub cancelled_by: Address,
+    pub cancelled_new_admin: Address,
 }
 
 /// Proposal cancelled with cooldown event (governance).
@@ -299,10 +310,18 @@ pub fn evt_gov_arb_registered(env: &Env)    -> Symbol { Symbol::new(env, "arb_re
 pub fn evt_gov_arb_unregistered(env: &Env)  -> Symbol { Symbol::new(env, "arb_unreg") }
 pub fn evt_gov_appeal_submitted(env: &Env)  -> Symbol { Symbol::new(env, "appeal_sub") }
 pub fn evt_gov_appeal_resolved(env: &Env)   -> Symbol { Symbol::new(env, "appeal_res") }
+pub fn evt_gov_admin_prop(env: &Env)         -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_gov_admin_acc(env: &Env)          -> Symbol { Symbol::new(env, "admin_acc") }
+pub fn evt_gov_mkt_intervention(env: &Env)   -> Symbol { Symbol::new(env, "mkt_intervention") }
+pub fn evt_gov_coord_detected(env: &Env)     -> Symbol { Symbol::new(env, "coord_detected") }
+pub fn evt_gov_barrier_found(env: &Env)      -> Symbol { Symbol::new(env, "barrier_found") }
 
 // --- staking ---
-pub fn evt_staking_staked(env: &Env)    -> Symbol { Symbol::new(env, "staked") }
-pub fn evt_staking_unstaked(env: &Env)  -> Symbol { Symbol::new(env, "unstaked") }
+pub fn evt_staking_staked(env: &Env)         -> Symbol { Symbol::new(env, "staked") }
+pub fn evt_staking_unstaked(env: &Env)       -> Symbol { Symbol::new(env, "unstaked") }
+pub fn evt_staking_admin_proposed(env: &Env) -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_staking_admin_accepted(env: &Env) -> Symbol { Symbol::new(env, "admin_acc") }
+pub fn evt_staking_admin_cancelled(env: &Env) -> Symbol { Symbol::new(env, "admin_cancel") }
 
 // --- timelock ---
 pub fn evt_timelock_init(env: &Env)     -> Symbol { Symbol::new(env, "initialized") }
@@ -330,7 +349,13 @@ pub fn evt_anomaly_hold_placed(env: &Env)    -> Symbol { Symbol::new(env, "hold_
 pub fn evt_anomaly_detected(env: &Env)       -> Symbol { Symbol::new(env, "detected") }
 pub fn evt_anomaly_hold_cleared(env: &Env)   -> Symbol { Symbol::new(env, "hold_cleared") }
 
-// --- verification ---
+// --- referral ---
+pub fn evt_referral_registered(env: &Env)  -> Symbol { Symbol::new(env, "registered") }
+pub fn evt_referral_reward(env: &Env)      -> Symbol { Symbol::new(env, "reward") }
+pub fn evt_referral_admin_prop(env: &Env)  -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_referral_velocity_alert(env: &Env) -> Symbol { Symbol::new(env, "velocity_alert") }
+
+// --- verify (verification) ---
 pub fn evt_verify_ok(env: &Env)     -> Symbol { Symbol::new(env, "verified") }
 pub fn evt_verify_revoke(env: &Env) -> Symbol { Symbol::new(env, "revoked") }
 
@@ -354,25 +379,40 @@ pub fn evt_treasury_tok_rejected(env: &Env) -> Symbol { Symbol::new(env, "tok_re
 pub fn evt_treasury_deposited(env: &Env)    -> Symbol { Symbol::new(env, "deposited") }
 pub fn evt_treasury_allocated(env: &Env)    -> Symbol { Symbol::new(env, "allocated") }
 pub fn evt_treasury_distributed(env: &Env)  -> Symbol { Symbol::new(env, "distributed") }
+pub fn evt_treasury_admin_prop(env: &Env)   -> Symbol { Symbol::new(env, "admin_prop") }
+pub fn evt_treasury_admin_acc(env: &Env)    -> Symbol { Symbol::new(env, "admin_acc") }
+pub fn evt_treasury_burn_exec(env: &Env)    -> Symbol { Symbol::new(env, "burn_exec") }
+pub fn evt_treasury_auth_added(env: &Env)   -> Symbol { Symbol::new(env, "auth_added") }
+pub fn evt_treasury_pricing_coord(env: &Env)-> Symbol { Symbol::new(env, "pricing_coord") }
+pub fn evt_treasury_rg_resumed(env: &Env)   -> Symbol { Symbol::new(env, "rg_resumed") }
+pub fn evt_treasury_oplog(env: &Env)        -> Symbol { Symbol::new(env, "oplog") }
+pub fn evt_treasury_deposit_from(env: &Env) -> Symbol { Symbol::new(env, "deposit_from") }
+pub fn evt_treasury_alloc_exec(env: &Env)   -> Symbol { Symbol::new(env, "alloc_exec") }
+pub fn evt_treasury_sched_dist(env: &Env)   -> Symbol { Symbol::new(env, "sched_dist") }
+pub fn evt_treasury_distrib_exec(env: &Env) -> Symbol { Symbol::new(env, "distrib_exec") }
+pub fn evt_treasury_buyback_ok(env: &Env)   -> Symbol { Symbol::new(env, "buyback_ok") }
+pub fn evt_treasury_buyback_fail(env: &Env) -> Symbol { Symbol::new(env, "buyback_fail") }
+pub fn evt_treasury_buyback_def(env: &Env)  -> Symbol { Symbol::new(env, "buyback_def") }
 
-// --- subscription ---
+// --- subscript (subscription) ---
 pub fn evt_sub_subscribed(env: &Env)  -> Symbol { Symbol::new(env, "subscribed") }
 pub fn evt_sub_expired(env: &Env)     -> Symbol { Symbol::new(env, "expired") }
 pub fn evt_sub_renewed(env: &Env)     -> Symbol { Symbol::new(env, "renewed") }
 pub fn evt_sub_cancelled(env: &Env)   -> Symbol { Symbol::new(env, "cancelled") }
 pub fn evt_sub_paused(env: &Env)      -> Symbol { Symbol::new(env, "paused") }
+pub fn evt_sub_renewpaid(env: &Env)   -> Symbol { Symbol::new(env, "renewpaid") }
 
-// --- streak rewards ---
+// --- streak (streak rewards) ---
 pub fn evt_streak_broken(env: &Env)   -> Symbol { Symbol::new(env, "broken") }
 pub fn evt_streak_updated(env: &Env)  -> Symbol { Symbol::new(env, "updated") }
 pub fn evt_streak_rewarded(env: &Env) -> Symbol { Symbol::new(env, "rewarded") }
 
-// --- velocity limits ---
+// --- velocity (velocity limits) ---
 pub fn evt_vel_exceeded(env: &Env)    -> Symbol { Symbol::new(env, "exceeded") }
 pub fn evt_vel_checked(env: &Env)     -> Symbol { Symbol::new(env, "checked") }
 pub fn evt_vel_daily_reset(env: &Env) -> Symbol { Symbol::new(env, "daily_reset") }
 
-// --- upgrade registry ---
+// --- upgrade (upgrade registry) ---
 pub fn evt_upgrade_proposed(env: &Env)   -> Symbol { Symbol::new(env, "proposed") }
 pub fn evt_upgrade_applied(env: &Env)    -> Symbol { Symbol::new(env, "applied") }
 pub fn evt_upgrade_signers(env: &Env)    -> Symbol { Symbol::new(env, "signers_upd") }
@@ -381,14 +421,14 @@ pub fn evt_upgrade_registered(env: &Env) -> Symbol { Symbol::new(env, "registere
 pub fn evt_upgrade_sub_added(env: &Env)  -> Symbol { Symbol::new(env, "sub_added") }
 pub fn evt_upgrade_sub_removed(env: &Env)-> Symbol { Symbol::new(env, "sub_removed") }
 
-// --- treasury analytics ---
+// --- trs_anlyt (treasury analytics) ---
 pub fn evt_trs_fee_revenue(env: &Env)      -> Symbol { Symbol::new(env, "fee_revenue") }
 pub fn evt_trs_referral_payout(env: &Env)  -> Symbol { Symbol::new(env, "ref_payout") }
 pub fn evt_trs_ins_reserve(env: &Env)      -> Symbol { Symbol::new(env, "ins_reserve") }
 pub fn evt_trs_metrics(env: &Env)          -> Symbol { Symbol::new(env, "metrics") }
 pub fn evt_trs_report_gen(env: &Env)       -> Symbol { Symbol::new(env, "report_gen") }
 
-// --- subscription analytics ---
+// --- sub_anlyt (subscription analytics) ---
 pub fn evt_sub_anlyt_metrics(env: &Env) -> Symbol { Symbol::new(env, "metrics") }
 
 // --- referral ---
@@ -400,14 +440,14 @@ pub fn evt_del_delegated(env: &Env)       -> Symbol { Symbol::new(env, "delegate
 pub fn evt_del_undelegated(env: &Env)     -> Symbol { Symbol::new(env, "undelegated") }
 pub fn evt_del_suspended(env: &Env)       -> Symbol { Symbol::new(env, "suspended") }
 
-// --- escrow_factory ---
+// --- esc_factory (escrow_factory) ---
 pub fn evt_ef_admin_proposed(env: &Env)   -> Symbol { Symbol::new(env, "admin_prop") }
 pub fn evt_ef_admin_accepted(env: &Env)   -> Symbol { Symbol::new(env, "admin_acc") }
 pub fn evt_ef_deployed(env: &Env)         -> Symbol { Symbol::new(env, "deployed") }
 pub fn evt_ef_impl_upgraded(env: &Env)    -> Symbol { Symbol::new(env, "impl_upg") }
 pub fn evt_ef_anomaly_warn(env: &Env)     -> Symbol { Symbol::new(env, "anom_warn") }
 
-// --- endorsements ---
+// --- endorsmnt (endorsements) ---
 pub fn evt_end_endorsed(env: &Env)        -> Symbol { Symbol::new(env, "endorsed") }
 pub fn evt_end_removed(env: &Env)         -> Symbol { Symbol::new(env, "removed") }
 pub fn evt_end_reendorsed(env: &Env)      -> Symbol { Symbol::new(env, "re_endorsed") }
@@ -420,12 +460,12 @@ pub fn evt_isa_payment_recorded(env: &Env)-> Symbol { Symbol::new(env, "payment_
 pub fn evt_isa_payment_missed(env: &Env)  -> Symbol { Symbol::new(env, "payment_missed") }
 pub fn evt_isa_defaulted(env: &Env)       -> Symbol { Symbol::new(env, "defaulted") }
 
-// --- rate_limiter ---
+// --- rate_limit (rate_limiter) ---
 pub fn evt_rl_exceeded(env: &Env)         -> Symbol { Symbol::new(env, "exceeded") }
 pub fn evt_rl_whitelist_added(env: &Env)  -> Symbol { Symbol::new(env, "wl_added") }
 pub fn evt_rl_whitelist_removed(env: &Env)-> Symbol { Symbol::new(env, "wl_removed") }
 
-// --- subscription analytics ---
+// --- sub_anlyt (subscription analytics) ---
 pub fn evt_sub_anlyt_metrics_updated(env: &Env) -> Symbol { Symbol::new(env, "metrics_upd") }
 
 // ---------------------------------------------------------------------------

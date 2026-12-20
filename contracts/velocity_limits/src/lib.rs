@@ -6,7 +6,18 @@ use soroban_sdk::{
 
 const DAY_SECS: u64 = 86_400;
 const MONTH_SECS: u64 = 30 * DAY_SECS;
-const UNLIMITED: i128 = i128::MAX;
+
+use shared::params::{get_param, key_hold_duration_secs, DEFAULT_HOLD_DURATION_SECS};
+
+/// Governance-managed hold duration in seconds (`HOLD_DURATION_SECS`).
+fn hold_duration_secs(env: &Env) -> u64 {
+    let secs = get_param(env, &key_hold_duration_secs(), DEFAULT_HOLD_DURATION_SECS);
+    if secs < 0 {
+        DEFAULT_HOLD_DURATION_SECS as u64
+    } else {
+        secs as u64
+    }
+}
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd)]
@@ -27,10 +38,25 @@ pub enum LimitTier {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Velocity limits for a tier. `None` means the limit is unlimited: the
+/// check is skipped entirely and no arithmetic is performed against it.
 pub struct LimitConfig {
-    pub per_tx_limit: i128,
-    pub daily_limit: i128,
-    pub monthly_limit: i128,
+    pub per_tx_limit: Option<i128>,
+    pub daily_limit: Option<i128>,
+    pub monthly_limit: Option<i128>,
+}
+
+/// True when `used + amount` would exceed `limit`. Unlimited (`None`) limits
+/// are never exceeded and never take part in arithmetic. A sum that would
+/// overflow `i128` necessarily exceeds any finite limit.
+fn exceeds(limit: Option<i128>, used: i128, amount: i128) -> bool {
+    match limit {
+        None => false,
+        Some(limit) => match used.checked_add(amount) {
+            Some(total) => total > limit,
+            None => true,
+        },
+    }
 }
 
 #[contracttype]
@@ -38,6 +64,15 @@ pub struct LimitConfig {
 pub struct TxRecord {
     pub timestamp: u64,
     pub amount_usd: i128,
+}
+
+/// A velocity hold: placed at `placed_at`, treated as cleared once the ledger
+/// time passes `expires_at`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserHoldRecord {
+    pub placed_at: u64,
+    pub expires_at: u64,
 }
 
 #[contracttype]
@@ -83,11 +118,33 @@ impl VelocityLimitsContract {
             .set(&DataKey::KycRegistry, &kyc_registry);
     }
 
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        Self::require_admin(&env);
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: set how long a hold lasts, in seconds.
+    pub fn set_hold_duration(env: Env, caller: Address, secs: u64) {
+        shared::params::set_param(&env, &caller, &key_hold_duration_secs(), secs as i128);
+    }
+
+    /// Current hold duration in seconds.
+    pub fn get_hold_duration(env: Env) -> u64 {
+        hold_duration_secs(&env)
+    }
+
+    /// The stored hold for a user, if any (it may already be expired).
+    pub fn get_hold(env: Env, user: Address) -> Option<UserHoldRecord> {
+        env.storage().persistent().get(&DataKey::UserOnHold(user))
+    }
+
     pub fn clear_hold(env: Env, user: Address) {
         Self::require_admin(&env);
         env.storage()
             .persistent()
-            .set(&DataKey::UserOnHold(user.clone()), &false);
+            .remove(&DataKey::UserOnHold(user.clone()));
         env.events()
             .publish((symbol_short!("hold"), symbol_short!("cleared"), user), ());
     }
@@ -113,11 +170,15 @@ impl VelocityLimitsContract {
         let (mut txs, daily_used, monthly_used) = Self::load_usage(&env, &user, now);
         let config = Self::limit_config_for(&env, &user);
 
-        if amount_usd > config.per_tx_limit {
+        if exceeds(config.per_tx_limit, 0, amount_usd) {
             // Per-transaction cap breach is treated as suspicious activity and auto-holds user.
-            env.storage()
-                .persistent()
-                .set(&DataKey::UserOnHold(user.clone()), &true);
+            env.storage().persistent().set(
+                &DataKey::UserOnHold(user.clone()),
+                &UserHoldRecord {
+                    placed_at: now,
+                    expires_at: now.saturating_add(hold_duration_secs(&env)),
+                },
+            );
             env.events().publish(
                 (Symbol::new(&env, "limit_exceeded"), user.clone()),
                 (symbol_short!("per_tx"), amount_usd),
@@ -125,7 +186,7 @@ impl VelocityLimitsContract {
             return false;
         }
 
-        if daily_used.saturating_add(amount_usd) > config.daily_limit {
+        if exceeds(config.daily_limit, daily_used, amount_usd) {
             env.events().publish(
                 (Symbol::new(&env, "limit_exceeded"), user.clone()),
                 (symbol_short!("daily"), amount_usd),
@@ -133,7 +194,7 @@ impl VelocityLimitsContract {
             return false;
         }
 
-        if monthly_used.saturating_add(amount_usd) > config.monthly_limit {
+        if exceeds(config.monthly_limit, monthly_used, amount_usd) {
             env.events().publish(
                 (Symbol::new(&env, "limit_exceeded"), user.clone()),
                 (symbol_short!("monthly"), amount_usd),
@@ -192,10 +253,13 @@ impl VelocityLimitsContract {
     }
 
     pub fn is_on_hold(env: Env, user: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UserOnHold(user))
-            .unwrap_or(false)
+        let hold: Option<UserHoldRecord> =
+            env.storage().persistent().get(&DataKey::UserOnHold(user));
+        match hold {
+            // A hold is cleared once the ledger time is past its expiry.
+            Some(record) => env.ledger().timestamp() <= record.expires_at,
+            None => false,
+        }
     }
 
     fn require_admin(env: &Env) {
@@ -227,19 +291,19 @@ impl VelocityLimitsContract {
     fn limit_config_for(env: &Env, user: &Address) -> LimitConfig {
         match Self::tier_for_kyc(Self::kyc_level_for(env, user)) {
             LimitTier::Basic => LimitConfig {
-                per_tx_limit: 500,
-                daily_limit: 1_000,
-                monthly_limit: 30_000,
+                per_tx_limit: Some(500),
+                daily_limit: Some(1_000),
+                monthly_limit: Some(30_000),
             },
             LimitTier::Enhanced => LimitConfig {
-                per_tx_limit: 5_000,
-                daily_limit: 10_000,
-                monthly_limit: 300_000,
+                per_tx_limit: Some(5_000),
+                daily_limit: Some(10_000),
+                monthly_limit: Some(300_000),
             },
             LimitTier::Institutional => LimitConfig {
-                per_tx_limit: UNLIMITED,
-                daily_limit: UNLIMITED,
-                monthly_limit: UNLIMITED,
+                per_tx_limit: None,
+                daily_limit: None,
+                monthly_limit: None,
             },
         }
     }
@@ -436,5 +500,120 @@ mod tests {
         assert_eq!(f.velocity().get_tier(&f.user), LimitTier::Basic);
         // Enhanced-tier amount now exceeds the Basic per-tx limit (500).
         assert!(!f.velocity().check_and_record(&f.user, &600));
+    }
+
+    #[contract]
+    struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_hold_expires_and_user_can_transact_again() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+
+        // Exceed the Basic per-tx limit (500): user is put on hold.
+        assert!(!f.velocity().check_and_record(&f.user, &600));
+        assert!(f.velocity().is_on_hold(&f.user));
+        let hold = f.velocity().get_hold(&f.user).unwrap();
+        assert_eq!(hold.placed_at, 1_000);
+        assert_eq!(hold.expires_at, 1_000 + 86_400);
+
+        // Still held at the expiry boundary; transactions are rejected.
+        f.env.ledger().set_timestamp(1_000 + 86_400);
+        assert!(f.velocity().is_on_hold(&f.user));
+        assert!(!f.velocity().check_and_record(&f.user, &100));
+
+        // Past expiry the hold is cleared and the user can transact.
+        f.env.ledger().set_timestamp(1_000 + 86_400 + 1);
+        assert!(!f.velocity().is_on_hold(&f.user));
+        assert!(f.velocity().check_and_record(&f.user, &100));
+    }
+
+    #[test]
+    fn test_hold_duration_is_governance_configurable() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        let rbac = f.env.register_contract(None, MockRbac);
+        let governance = Address::generate(&f.env);
+        f.velocity().init_protocol_params(&rbac);
+
+        assert_eq!(f.velocity().get_hold_duration(), 86_400);
+        f.velocity().set_hold_duration(&governance, &60);
+        assert_eq!(f.velocity().get_hold_duration(), 60);
+
+        assert!(!f.velocity().check_and_record(&f.user, &600));
+        assert_eq!(f.velocity().get_hold(&f.user).unwrap().expires_at, 1_060);
+
+        f.env.ledger().set_timestamp(1_061);
+        assert!(!f.velocity().is_on_hold(&f.user));
+    }
+
+    #[test]
+    fn test_admin_clear_hold_removes_hold_immediately() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+
+        assert!(!f.velocity().check_and_record(&f.user, &600));
+        assert!(f.velocity().is_on_hold(&f.user));
+
+        f.velocity().clear_hold(&f.user);
+        assert!(!f.velocity().is_on_hold(&f.user));
+        assert_eq!(f.velocity().get_hold(&f.user), None);
+    }
+
+    // ── #1553: unlimited tier must not overflow ────────────────────────────
+
+    #[test]
+    fn test_institutional_user_can_transact_max_amount_without_panic() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        f.kyc().set_level(&f.user, &KycLevel::Institutional);
+        assert_eq!(f.velocity().get_tier(&f.user), LimitTier::Institutional);
+
+        assert!(f.velocity().check_and_record(&f.user, &i128::MAX));
+        // Usage is already i128::MAX; further transfers must still succeed
+        // because no arithmetic is performed against an unlimited limit.
+        assert!(f.velocity().check_and_record(&f.user, &i128::MAX));
+        assert!(f.velocity().check_and_record(&f.user, &1));
+        assert!(!f.velocity().is_on_hold(&f.user));
+    }
+
+    #[test]
+    fn test_institutional_user_large_repeated_transfers() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        f.kyc().set_level(&f.user, &KycLevel::Institutional);
+
+        let big = i128::MAX / 2;
+        for _ in 0..4 {
+            assert!(f.velocity().check_and_record(&f.user, &big));
+        }
+    }
+
+    #[test]
+    fn test_limited_tier_overflowing_sum_is_rejected_not_panicking() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        f.kyc().set_level(&f.user, &KycLevel::Institutional);
+        assert!(f.velocity().check_and_record(&f.user, &i128::MAX));
+
+        // Downgrade: usage near i128::MAX + any amount would overflow; the
+        // limit check must reject cleanly instead of panicking.
+        f.kyc().set_level(&f.user, &KycLevel::Enhanced);
+        assert!(!f.velocity().check_and_record(&f.user, &100));
+    }
+
+    #[test]
+    fn test_exceeds_helper() {
+        assert!(!exceeds(None, i128::MAX, i128::MAX));
+        assert!(exceeds(Some(100), i128::MAX, 1));
+        assert!(exceeds(Some(100), 50, 51));
+        assert!(!exceeds(Some(100), 50, 50));
     }
 }

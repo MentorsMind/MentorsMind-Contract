@@ -19,8 +19,14 @@ pub trait CreditScoreContractTrait {
 
 use shared::{
     get_all_params, get_param, init_protocol_params, set_param,
-    key_interest_rate_bps, key_min_credit_score, DEFAULT_MIN_CREDIT_SCORE,
+    key_cooldown_days, key_interest_rate_bps, key_min_bond, key_min_credit_score,
+    key_min_deposit_lock_ledgers, key_platform_fee_bps, key_sub_expiry_grace, key_tier_bronze,
+    key_tier_gold, key_tier_silver, DEFAULT_COOLDOWN_DAYS, DEFAULT_INTEREST_RATE_BPS,
+    DEFAULT_MIN_BOND, DEFAULT_MIN_CREDIT_SCORE, DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS,
+    DEFAULT_PLATFORM_FEE_BPS, DEFAULT_SUB_EXPIRY_GRACE, DEFAULT_TIER_BRONZE, DEFAULT_TIER_GOLD,
+    DEFAULT_TIER_SILVER,
 };
+use shared::pagination::{Pagination, MAX_PAGE_SIZE};
 
 // ---------------------------------------------------------------------------
 // Storage Keys
@@ -39,6 +45,7 @@ pub enum DataKey {
     LenderBalance(Address),
     Loan(Address),
     LoanCount,
+    LoanIndex(u32),
     /// Ledger sequence at which a lender last deposited.
     LenderDepositLedger(Address),
     /// Running borrow total for an address within the current ledger sequence.
@@ -118,6 +125,8 @@ pub enum Error {
     AuctionNotFound = 14,
     AuctionAlreadyActive = 15,
     AuctionAlreadySettled = 16,
+    /// Withdrawal attempted before the minimum deposit lock-up elapsed (#1625).
+    DepositTooRecent = 17,
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +279,14 @@ impl LendingPool {
     }
 
     /// Return all current `(Symbol, i128)` parameter pairs for monitoring.
+    #[deprecated(note = "use get_params_paginated for bounded responses")]
     pub fn get_all_params(env: Env) -> Vec<(Symbol, i128)> {
         get_all_params(&env)
+    }
+
+    /// Return paginated protocol parameters for monitoring.
+    pub fn get_params_paginated(env: Env, page: u32, page_size: u32) -> Vec<(Symbol, i128)> {
+        shared::params::get_params_paginated(&env, page, page_size)
     }
 
     // -----------------------------------------------------------------------
@@ -510,9 +525,17 @@ impl LendingPool {
         env.events()
             .publish((symbol_short!("deposited"),), (lender.clone(), amount, lp_tokens));
 
-        env.storage().instance().set(
-            &DataKey::LenderDepositLedger(lender),
-            &env.ledger().sequence(),
+        // Record the deposit ledger in persistent storage (matching the read
+        // and TTL extension performed by `withdraw`) so the flash-loan guard
+        // and the minimum lock-up check can actually observe it.
+        let deposit_ledger_key = DataKey::LenderDepositLedger(lender);
+        env.storage()
+            .persistent()
+            .set(&deposit_ledger_key, &env.ledger().sequence());
+        env.storage().persistent().extend_ttl(
+            &deposit_ledger_key,
+            LEDGER_GUARD_TTL_THRESHOLD,
+            LEDGER_GUARD_TTL_BUMP,
         );
 
         Ok(lp_tokens)
@@ -529,21 +552,36 @@ impl LendingPool {
 
         lender.require_auth();
 
+        let current_ledger = env.ledger().sequence();
         let deposit_ledger_key = DataKey::LenderDepositLedger(lender.clone());
-        let deposit_ledger: u32 = env
-            .storage()
-            .persistent()
-            .get(&deposit_ledger_key)
-            .unwrap_or(0);
-        if deposit_ledger != 0 {
+        let deposit_ledger: Option<u32> = env.storage().persistent().get(&deposit_ledger_key);
+        if deposit_ledger.is_some() {
             env.storage().persistent().extend_ttl(
                 &deposit_ledger_key,
                 LEDGER_GUARD_TTL_THRESHOLD,
                 LEDGER_GUARD_TTL_BUMP,
             );
         }
-        if deposit_ledger == env.ledger().sequence() {
-            return Err(Error::SameBlockDepositWithdraw);
+
+        if let Some(deposit_seq) = deposit_ledger {
+            if deposit_seq == current_ledger {
+                return Err(Error::SameBlockDepositWithdraw);
+            }
+
+            // Enforce the governance-configurable minimum lock-up between the
+            // lender's most recent deposit and this withdrawal (#1625).
+            // Without it, a liquidity provider could deposit just before a
+            // distribution snapshot and withdraw immediately after, extracting
+            // yield without providing sustained liquidity.
+            let min_lock_ledgers = get_param(
+                &env,
+                &key_min_deposit_lock_ledgers(),
+                DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS,
+            )
+            .clamp(0, u32::MAX as i128) as u32;
+            if current_ledger.saturating_sub(deposit_seq) < min_lock_ledgers {
+                return Err(Error::DepositTooRecent);
+            }
         }
 
         let lender_balance: i128 = env
@@ -750,6 +788,18 @@ impl LendingPool {
             repaid: false,
         };
 
+        let loan_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LoanCount)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&DataKey::LoanIndex(loan_count), &borrower);
+        env.storage()
+            .persistent()
+            .set(&DataKey::LoanCount, &(loan_count + 1));
+
         env.storage()
             .persistent()
             .set(&DataKey::Loan(borrower.clone()), &loan);
@@ -826,6 +876,32 @@ impl LendingPool {
             .persistent()
             .get(&DataKey::Loan(borrower))
             .ok_or(Error::LoanNotFound)
+    }
+
+    /// Total number of loans created.
+    pub fn get_loan_count(env: Env) -> u32 {
+        env.storage().persistent().get(&DataKey::LoanCount).unwrap_or(0)
+    }
+
+    /// Paginated view of loans by creation index.
+    pub fn get_loans_page(env: Env, offset: u32, limit: u32) -> Vec<LoanRecord> {
+        let total = Self::get_loan_count(env.clone());
+        let (start, end) = Pagination::bounds(total, offset, limit);
+        let mut out = Vec::new(&env);
+        let mut i = start;
+        while i < end {
+            if let Some(borrower) = env
+                .storage()
+                .persistent()
+                .get::<_, Address>(&DataKey::LoanIndex(i))
+            {
+                if let Some(loan) = env.storage().persistent().get::<_, LoanRecord>(&DataKey::Loan(borrower)) {
+                    out.push_back(loan);
+                }
+            }
+            i += 1;
+        }
+        out
     }
 
     pub fn get_block_borrow_total(env: Env, borrower: Address) -> i128 {
@@ -1194,6 +1270,7 @@ impl LendingPool {
 mod test {
     use super::*;
     use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::Ledger as _;
     use soroban_sdk::Env;
 
     // --- Mock USDC token (mint / balance / transfer) ---
@@ -1255,11 +1332,23 @@ mod test {
         }
     }
 
+    #[contract]
+    pub struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _account: Address) -> bool {
+            true
+        }
+    }
+
     struct Fixture {
         env: Env,
         admin: Address,
+        lender: Address,
         pool: LendingPoolClient<'static>,
         score: MockCreditScoreClient<'static>,
+        token: MockTokenClient<'static>,
     }
 
     fn setup() -> Fixture {
@@ -1274,7 +1363,7 @@ mod test {
         let score_id = env.register_contract(None, MockCreditScore);
         let score = MockCreditScoreClient::new(&env, &score_id);
 
-        let rbac_id = Address::generate(&env);
+        let rbac_id = env.register_contract(None, MockRbac);
 
         let pool_id = env.register_contract(None, LendingPool);
         let pool = LendingPoolClient::new(&env, &pool_id);
@@ -1285,7 +1374,7 @@ mod test {
         token.mint(&lender, &1_000_000);
         pool.deposit(&lender, &1_000_000);
 
-        Fixture { env, admin, pool, score }
+        Fixture { env, admin, lender, pool, score, token }
     }
 
     /// Attempt a borrow with a fresh borrower at the given credit score,
@@ -1310,6 +1399,32 @@ mod test {
     fn test_default_min_credit_score_is_600() {
         let f = setup();
         assert_eq!(f.pool.get_min_credit_score(), 600);
+    }
+
+    #[test]
+    fn test_get_all_params_defaults_and_updates() {
+        let f = setup();
+        let params = f.pool.get_all_params();
+        let expected = [
+            (key_min_bond(), DEFAULT_MIN_BOND),
+            (key_min_credit_score(), DEFAULT_MIN_CREDIT_SCORE),
+            (key_interest_rate_bps(), DEFAULT_INTEREST_RATE_BPS),
+            (key_platform_fee_bps(), DEFAULT_PLATFORM_FEE_BPS),
+            (key_cooldown_days(), DEFAULT_COOLDOWN_DAYS),
+            (key_tier_bronze(), DEFAULT_TIER_BRONZE),
+            (key_tier_silver(), DEFAULT_TIER_SILVER),
+            (key_tier_gold(), DEFAULT_TIER_GOLD),
+            (key_sub_expiry_grace(), DEFAULT_SUB_EXPIRY_GRACE),
+        ];
+
+        assert_eq!(params.len(), expected.len() as u32);
+        for (index, expected_param) in expected.iter().enumerate() {
+            assert_eq!(params.get(index as u32).unwrap(), expected_param.clone());
+        }
+
+        f.pool.set_param(&f.admin, &key_interest_rate_bps(), &350);
+        let updated = f.pool.get_all_params();
+        assert_eq!(updated.get(2).unwrap(), (key_interest_rate_bps(), 350));
     }
 
     #[test]
@@ -1339,5 +1454,221 @@ mod test {
         assert_borrow_rejected(&f, 650);
         // 700 passes.
         assert_borrow_ok(&f, 700);
+    }
+
+    #[test]
+    fn test_loan_pagination_views() {
+        let f = setup();
+        let b1 = Address::generate(&f.env);
+        let b2 = Address::generate(&f.env);
+        f.score.set_score(&700);
+        f.pool.borrow(&b1, &1_000, &symbol_short!("s1"));
+        f.pool.borrow(&b2, &2_000, &symbol_short!("s2"));
+
+        assert_eq!(f.pool.get_loan_count(), 2);
+        let page = f.pool.get_loans_page(&0, &1);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page.get(0).unwrap().borrower, b1);
+        let page2 = f.pool.get_loans_page(&1, &10);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2.get(0).unwrap().borrower, b2);
+    }
+
+    /// #1625: a withdrawal before MIN_DEPOSIT_LOCK_LEDGERS have elapsed is
+    /// rejected with `DepositTooRecent`.
+    #[test]
+    fn test_withdraw_before_lock_up_rejected() {
+        let f = setup();
+
+        // Start at a non-zero ledger, then deposit so the deposit ledger is
+        // recorded unambiguously.
+        f.env.ledger().with_mut(|li| li.sequence_number = 1_000);
+        f.token.mint(&f.lender, &5_000);
+        f.pool.deposit(&f.lender, &5_000);
+
+        // One ledger later, still well inside the default lock-up window.
+        f.env.ledger().with_mut(|li| li.sequence_number = 1_001);
+        assert_eq!(
+            f.pool.try_withdraw(&f.lender, &5_000),
+            Err(Ok(Error::DepositTooRecent))
+        );
+    }
+
+    /// #1625: once the lock-up has fully elapsed the withdrawal succeeds.
+    #[test]
+    fn test_withdraw_after_lock_up_allowed() {
+        let f = setup();
+
+        f.env.ledger().with_mut(|li| li.sequence_number = 1_000);
+        f.token.mint(&f.lender, &5_000);
+        f.pool.deposit(&f.lender, &5_000);
+
+        let unlock_ledger = 1_000 + DEFAULT_MIN_DEPOSIT_LOCK_LEDGERS as u32;
+        f.env.ledger().with_mut(|li| li.sequence_number = unlock_ledger);
+        assert_eq!(f.pool.try_withdraw(&f.lender, &5_000), Ok(Ok(5_000)));
+    }
+
+    /// #1625: MIN_DEPOSIT_LOCK_LEDGERS is governance-configurable — shortening
+    /// it lets a withdrawal through that the default would have blocked.
+    #[test]
+    fn test_lock_up_is_governance_configurable() {
+        let f = setup();
+
+        f.env.ledger().with_mut(|li| li.sequence_number = 1_000);
+        f.token.mint(&f.lender, &5_000);
+        f.pool.deposit(&f.lender, &5_000);
+
+        // Governance reduces the lock-up to a single ledger.
+        f.pool.set_param(&f.admin, &key_min_deposit_lock_ledgers(), &1);
+
+        f.env.ledger().with_mut(|li| li.sequence_number = 1_001);
+        assert_eq!(f.pool.try_withdraw(&f.lender, &5_000), Ok(Ok(5_000)));
+    }
+
+    /// #1625: the pre-existing same-block guard still fires (its storage read
+    /// now sees the deposit ledger written by `deposit`).
+    #[test]
+    fn test_same_block_deposit_withdraw_still_rejected() {
+        let f = setup();
+
+        f.env.ledger().with_mut(|li| li.sequence_number = 500);
+        f.token.mint(&f.lender, &1_000);
+        f.pool.deposit(&f.lender, &1_000);
+
+        assert_eq!(
+            f.pool.try_withdraw(&f.lender, &1_000),
+            Err(Ok(Error::SameBlockDepositWithdraw))
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Liquidation auction (#1626 / #667)
+    // -----------------------------------------------------------------------
+
+    /// Opens a loan for a fresh, creditworthy borrower and returns the address.
+    fn open_loan(f: &Fixture, amount: i128) -> Address {
+        f.score.set_score(&700);
+        let borrower = Address::generate(&f.env);
+        f.pool.borrow(&borrower, &amount, &symbol_short!("sess"));
+        borrower
+    }
+
+    /// Advances the ledger timestamp one second past the borrower's due date.
+    fn advance_past_due(f: &Fixture, borrower: &Address) {
+        let due_at = f.pool.get_loan(borrower).due_at;
+        f.env
+            .ledger()
+            .with_mut(|li| li.timestamp = due_at + 1);
+    }
+
+    #[test]
+    fn test_start_auction_before_due_rejected() {
+        let f = setup();
+        let borrower = open_loan(&f, 50_000);
+
+        assert_eq!(
+            f.pool.try_start_liquidation_auction(&borrower),
+            Err(Ok(Error::LoanNotDue))
+        );
+    }
+
+    #[test]
+    fn test_start_auction_creates_and_guards_active_auction() {
+        let f = setup();
+        let borrower = open_loan(&f, 50_000);
+        advance_past_due(&f, &borrower);
+
+        assert_eq!(f.pool.try_start_liquidation_auction(&borrower), Ok(Ok(())));
+        // A second start while the auction is still active is rejected.
+        assert_eq!(
+            f.pool.try_start_liquidation_auction(&borrower),
+            Err(Ok(Error::AuctionAlreadyActive))
+        );
+    }
+
+    #[test]
+    fn test_auction_discount_ramps_and_caps() {
+        let f = setup();
+        let borrower = open_loan(&f, 50_000);
+        advance_past_due(&f, &borrower);
+        let started_at = f.env.ledger().timestamp();
+        f.pool.start_liquidation_auction(&borrower);
+
+        // Freshly started: no discount yet.
+        assert_eq!(f.pool.get_auction_discount(&borrower), 0);
+
+        // Halfway through the window: half of the maximum discount.
+        f.env
+            .ledger()
+            .with_mut(|li| li.timestamp = started_at + AUCTION_DURATION_SECS / 2);
+        assert_eq!(
+            f.pool.get_auction_discount(&borrower),
+            MAX_AUCTION_DISCOUNT_BPS / 2
+        );
+
+        // At/after the full window the discount is capped at the maximum.
+        f.env
+            .ledger()
+            .with_mut(|li| li.timestamp = started_at + AUCTION_DURATION_SECS);
+        assert_eq!(
+            f.pool.get_auction_discount(&borrower),
+            MAX_AUCTION_DISCOUNT_BPS
+        );
+    }
+
+    #[test]
+    fn test_execute_liquidation_settles_auction() {
+        let f = setup();
+        let borrower = open_loan(&f, 50_000);
+        advance_past_due(&f, &borrower);
+        f.pool.start_liquidation_auction(&borrower);
+
+        let liquidator = Address::generate(&f.env);
+        f.token.mint(&liquidator, &200_000);
+
+        assert_eq!(
+            f.pool.try_execute_liquidation(&liquidator, &borrower),
+            Ok(Ok(()))
+        );
+
+        // The loan is repaid and the auction record has been cleared.
+        assert!(f.pool.get_loan(&borrower).repaid);
+        assert_eq!(
+            f.pool.try_get_auction_discount(&borrower),
+            Err(Ok(Error::AuctionNotFound))
+        );
+    }
+
+    #[test]
+    fn test_execute_liquidation_without_auction_rejected() {
+        let f = setup();
+        let borrower = open_loan(&f, 50_000);
+        advance_past_due(&f, &borrower);
+
+        let liquidator = Address::generate(&f.env);
+        f.token.mint(&liquidator, &200_000);
+
+        assert_eq!(
+            f.pool.try_execute_liquidation(&liquidator, &borrower),
+            Err(Ok(Error::AuctionNotFound))
+        );
+    }
+
+    #[test]
+    fn test_force_liquidate_clears_auction_and_records_bad_debt() {
+        let f = setup();
+        let borrower = open_loan(&f, 50_000);
+        advance_past_due(&f, &borrower);
+        f.pool.start_liquidation_auction(&borrower);
+
+        let loan = f.pool.get_loan(&borrower);
+        let expected_bad_debt = loan.amount + loan.fee;
+
+        assert_eq!(f.pool.try_force_liquidate(&f.admin, &borrower), Ok(Ok(())));
+        assert_eq!(f.pool.get_bad_debt(), expected_bad_debt);
+        assert_eq!(
+            f.pool.try_get_auction_discount(&borrower),
+            Err(Ok(Error::AuctionNotFound))
+        );
     }
 }
