@@ -8,6 +8,18 @@ const DAY_SECS: u64 = 86_400;
 const MONTH_SECS: u64 = 30 * DAY_SECS;
 const UNLIMITED: i128 = i128::MAX;
 
+use shared::params::{get_param, key_hold_duration_secs, DEFAULT_HOLD_DURATION_SECS};
+
+/// Governance-managed hold duration in seconds (`HOLD_DURATION_SECS`).
+fn hold_duration_secs(env: &Env) -> u64 {
+    let secs = get_param(env, &key_hold_duration_secs(), DEFAULT_HOLD_DURATION_SECS);
+    if secs < 0 {
+        DEFAULT_HOLD_DURATION_SECS as u64
+    } else {
+        secs as u64
+    }
+}
+
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd)]
 pub enum KycLevel {
@@ -38,6 +50,15 @@ pub struct LimitConfig {
 pub struct TxRecord {
     pub timestamp: u64,
     pub amount_usd: i128,
+}
+
+/// A velocity hold: placed at `placed_at`, treated as cleared once the ledger
+/// time passes `expires_at`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserHoldRecord {
+    pub placed_at: u64,
+    pub expires_at: u64,
 }
 
 #[contracttype]
@@ -83,11 +104,33 @@ impl VelocityLimitsContract {
             .set(&DataKey::KycRegistry, &kyc_registry);
     }
 
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        Self::require_admin(&env);
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: set how long a hold lasts, in seconds.
+    pub fn set_hold_duration(env: Env, caller: Address, secs: u64) {
+        shared::params::set_param(&env, &caller, &key_hold_duration_secs(), secs as i128);
+    }
+
+    /// Current hold duration in seconds.
+    pub fn get_hold_duration(env: Env) -> u64 {
+        hold_duration_secs(&env)
+    }
+
+    /// The stored hold for a user, if any (it may already be expired).
+    pub fn get_hold(env: Env, user: Address) -> Option<UserHoldRecord> {
+        env.storage().persistent().get(&DataKey::UserOnHold(user))
+    }
+
     pub fn clear_hold(env: Env, user: Address) {
         Self::require_admin(&env);
         env.storage()
             .persistent()
-            .set(&DataKey::UserOnHold(user.clone()), &false);
+            .remove(&DataKey::UserOnHold(user.clone()));
         env.events()
             .publish((symbol_short!("hold"), symbol_short!("cleared"), user), ());
     }
@@ -115,9 +158,13 @@ impl VelocityLimitsContract {
 
         if amount_usd > config.per_tx_limit {
             // Per-transaction cap breach is treated as suspicious activity and auto-holds user.
-            env.storage()
-                .persistent()
-                .set(&DataKey::UserOnHold(user.clone()), &true);
+            env.storage().persistent().set(
+                &DataKey::UserOnHold(user.clone()),
+                &UserHoldRecord {
+                    placed_at: now,
+                    expires_at: now.saturating_add(hold_duration_secs(&env)),
+                },
+            );
             env.events().publish(
                 (Symbol::new(&env, "limit_exceeded"), user.clone()),
                 (symbol_short!("per_tx"), amount_usd),
@@ -192,10 +239,13 @@ impl VelocityLimitsContract {
     }
 
     pub fn is_on_hold(env: Env, user: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::UserOnHold(user))
-            .unwrap_or(false)
+        let hold: Option<UserHoldRecord> =
+            env.storage().persistent().get(&DataKey::UserOnHold(user));
+        match hold {
+            // A hold is cleared once the ledger time is past its expiry.
+            Some(record) => env.ledger().timestamp() <= record.expires_at,
+            None => false,
+        }
     }
 
     fn require_admin(env: &Env) {
@@ -436,5 +486,70 @@ mod tests {
         assert_eq!(f.velocity().get_tier(&f.user), LimitTier::Basic);
         // Enhanced-tier amount now exceeds the Basic per-tx limit (500).
         assert!(!f.velocity().check_and_record(&f.user, &600));
+    }
+
+    #[contract]
+    struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_hold_expires_and_user_can_transact_again() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+
+        // Exceed the Basic per-tx limit (500): user is put on hold.
+        assert!(!f.velocity().check_and_record(&f.user, &600));
+        assert!(f.velocity().is_on_hold(&f.user));
+        let hold = f.velocity().get_hold(&f.user).unwrap();
+        assert_eq!(hold.placed_at, 1_000);
+        assert_eq!(hold.expires_at, 1_000 + 86_400);
+
+        // Still held at the expiry boundary; transactions are rejected.
+        f.env.ledger().set_timestamp(1_000 + 86_400);
+        assert!(f.velocity().is_on_hold(&f.user));
+        assert!(!f.velocity().check_and_record(&f.user, &100));
+
+        // Past expiry the hold is cleared and the user can transact.
+        f.env.ledger().set_timestamp(1_000 + 86_400 + 1);
+        assert!(!f.velocity().is_on_hold(&f.user));
+        assert!(f.velocity().check_and_record(&f.user, &100));
+    }
+
+    #[test]
+    fn test_hold_duration_is_governance_configurable() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+        let rbac = f.env.register_contract(None, MockRbac);
+        let governance = Address::generate(&f.env);
+        f.velocity().init_protocol_params(&rbac);
+
+        assert_eq!(f.velocity().get_hold_duration(), 86_400);
+        f.velocity().set_hold_duration(&governance, &60);
+        assert_eq!(f.velocity().get_hold_duration(), 60);
+
+        assert!(!f.velocity().check_and_record(&f.user, &600));
+        assert_eq!(f.velocity().get_hold(&f.user).unwrap().expires_at, 1_060);
+
+        f.env.ledger().set_timestamp(1_061);
+        assert!(!f.velocity().is_on_hold(&f.user));
+    }
+
+    #[test]
+    fn test_admin_clear_hold_removes_hold_immediately() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(1_000);
+
+        assert!(!f.velocity().check_and_record(&f.user, &600));
+        assert!(f.velocity().is_on_hold(&f.user));
+
+        f.velocity().clear_hold(&f.user);
+        assert!(!f.velocity().is_on_hold(&f.user));
+        assert_eq!(f.velocity().get_hold(&f.user), None);
     }
 }
