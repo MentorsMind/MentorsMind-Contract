@@ -1,8 +1,7 @@
-name: Kani Formal Verification (Timelock)
+name: Kani Formal Verification
 
-# Optional / non-blocking formal-verification job for the TimelockController
-# (Issue #622). It proves the timelock's timestamp-arithmetic and
-# state-transition invariants with the Kani model checker.
+# Optional / non-blocking formal-verification job.
+# Discovers all contracts with a `src/proofs.rs` and runs Kani per crate.
 #
 # This job is intentionally NOT a required check: `continue-on-error: true`
 # means a failure here never blocks a PR's required status checks. It exists to
@@ -14,24 +13,73 @@ on:
       - main
       - develop
     paths:
-      - 'contracts/timelock/**'
+      - 'contracts/**'
+      - 'formal_verification/**'
       - '.github/workflows/kani.yml'
   pull_request:
     branches:
       - main
       - develop
     paths:
-      - 'contracts/timelock/**'
+      - 'contracts/**'
+      - 'formal_verification/**'
       - '.github/workflows/kani.yml'
   workflow_dispatch: {}
 
 jobs:
+  discover-proofs:
+    name: Discover proof targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Discover contracts with proofs.rs
+        id: discover
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+
+          items = []
+          for proof in sorted(glob.glob('contracts/*/src/proofs.rs')):
+              crate_dir = os.path.dirname(os.path.dirname(proof))
+              manifest = os.path.join(crate_dir, 'Cargo.toml')
+              name = None
+              with open(manifest, encoding='utf-8') as f:
+                  for line in f:
+                      if line.startswith('name ='):
+                          name = line.split('=', 1)[1].strip().strip('"')
+                          break
+              if not name:
+                  continue
+              # Per-contract timeout (minutes) is configurable via a .kani-timeout file.
+              timeout = 30
+              timeout_file = os.path.join(crate_dir, '.kani-timeout')
+              if os.path.exists(timeout_file):
+                  with open(timeout_file, encoding='utf-8') as f:
+                      timeout = int(f.read().strip())
+              items.append({'dir': crate_dir, 'package': name, 'timeout': timeout})
+
+          matrix = {'include': items}
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              f.write('matrix=' + json.dumps(matrix) + '\n')
+          print(json.dumps(matrix))
+          PY
+
   kani:
-    name: Verify timelock invariants (optional)
+    name: Verify ${{ matrix.package }} invariants (optional)
+    needs: discover-proofs
+    if: ${{ needs.discover-proofs.outputs.matrix != '{"include":[]}' }}
     runs-on: ubuntu-latest
     # Non-blocking: this job may fail without failing the overall workflow's
     # required checks.
     continue-on-error: true
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover-proofs.outputs.matrix) }}
 
     steps:
       - name: Checkout code
@@ -52,13 +100,14 @@ jobs:
           cargo kani setup
 
       - name: Run Kani proofs
-        working-directory: contracts/timelock
+        working-directory: ${{ matrix.dir }}
         run: cargo kani --output-format terse
 
   economic-invariants:
     name: Verify economic invariants (optional)
     runs-on: ubuntu-latest
     continue-on-error: true
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

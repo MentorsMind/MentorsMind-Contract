@@ -1,8 +1,9 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env, Symbol, Vec, xdr::ToXdr,
 };
+use shared::{Pagination, MAX_PAGE_SIZE, compute_checksum};
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -70,6 +71,14 @@ pub struct AnalyticsReport {
     pub period_end: u64,
 }
 
+/// Analytics record with integrity hash
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnalyticsRecord {
+    pub record_data: AnalyticsReport,
+    pub data_hash: BytesN<32>,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -92,6 +101,12 @@ pub enum DataKey {
     TreasuryMetricsCount,
     /// Individual treasury metrics: DataKey::TreasuryMetrics(index)
     TreasuryMetrics(u32),
+    /// Analytics records with integrity verification
+    AnalyticsRecordCount,
+    /// Individual analytics record: DataKey::AnalyticsRecord(index)
+    AnalyticsRecord(u32),
+    /// Data hash for integrity verification: DataKey::AnalyticsRecordHash(index)
+    AnalyticsRecordHash(u32),
 }
 
 #[contract]
@@ -116,6 +131,9 @@ impl TreasuryAnalyticsContract {
         env.storage()
             .persistent()
             .set(&DataKey::TreasuryMetricsCount, &0u32);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AnalyticsRecordCount, &0u32);
 
         Ok(())
     }
@@ -198,6 +216,31 @@ impl TreasuryAnalyticsContract {
             .unwrap_or(0u32)
     }
 
+    /// Get a page of fee revenue records using shared Pagination.
+    /// limit is clamped to MAX_PAGE_SIZE before resolving the slice.
+    pub fn get_fee_revenue_page(env: Env, offset: u32, limit: u32) -> Vec<FeeRevenue> {
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::FeeRevenueCount)
+            .unwrap_or(0u32);
+
+        let (start, end) = Pagination::bounds(count, offset, limit);
+        let mut result = Vec::new(&env);
+
+        for i in start..end {
+            if let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, FeeRevenue>(&DataKey::FeeRevenue(i))
+            {
+                result.push_back(record);
+            }
+        }
+
+        result
+    }
+
     // -----------------------------------------------------------------------
     // Referral Payout Analysis
     // -----------------------------------------------------------------------
@@ -274,6 +317,31 @@ impl TreasuryAnalyticsContract {
             .persistent()
             .get(&DataKey::ReferralPayoutCount)
             .unwrap_or(0u32)
+    }
+
+    /// Get a page of referral payout records using shared Pagination.
+    /// limit is clamped to MAX_PAGE_SIZE before resolving the slice.
+    pub fn get_referral_payout_page(env: Env, offset: u32, limit: u32) -> Vec<ReferralPayout> {
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ReferralPayoutCount)
+            .unwrap_or(0u32);
+
+        let (start, end) = Pagination::bounds(count, offset, limit);
+        let mut result = Vec::new(&env);
+
+        for i in start..end {
+            if let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, ReferralPayout>(&DataKey::ReferralPayout(i))
+            {
+                result.push_back(record);
+            }
+        }
+
+        result
     }
 
     // -----------------------------------------------------------------------
@@ -594,6 +662,83 @@ impl TreasuryAnalyticsContract {
 
         result
     }
+
+    // -----------------------------------------------------------------------
+    // Analytics Integrity Verification
+    // -----------------------------------------------------------------------
+
+    /// Record an analytics report with computed integrity hash
+    pub fn record_analytics(env: Env, report: AnalyticsReport) -> Result<u32, Error> {
+        let admin = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        admin.require_auth();
+
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AnalyticsRecordCount)
+            .unwrap_or(0u32);
+
+        let hash = Self::compute_analytics_hash(&env, &report);
+        let record = AnalyticsRecord {
+            record_data: report.clone(),
+            data_hash: hash.clone(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::AnalyticsRecord(count), &record);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AnalyticsRecordHash(count), &hash);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AnalyticsRecordCount, &(count + 1));
+
+        Ok(count)
+    }
+
+    /// Compute the integrity hash for an analytics report
+    fn compute_analytics_hash(env: &Env, report: &AnalyticsReport) -> BytesN<32> {
+        let mut payload = Bytes::new(env);
+        payload.append(&report.total_fee_revenue.to_xdr(env));
+        payload.append(&report.total_referral_payouts.to_xdr(env));
+        payload.append(&report.net_treasury_growth.to_xdr(env));
+        payload.append(&report.period_start.to_xdr(env));
+        payload.append(&report.period_end.to_xdr(env));
+        compute_checksum(env, &payload)
+    }
+
+    /// Verify the integrity of an analytics record
+    pub fn verify_analytics_integrity(env: Env, record_id: u32) -> Result<bool, Error> {
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, AnalyticsRecord>(&DataKey::AnalyticsRecord(record_id))
+            .ok_or(Error::RecordNotFound)?;
+
+        let computed_hash = Self::compute_analytics_hash(&env, &record.record_data);
+        Ok(computed_hash == record.data_hash)
+    }
+
+    /// Get an analytics record by ID
+    pub fn get_analytics_record(env: Env, record_id: u32) -> Result<AnalyticsRecord, Error> {
+        env.storage()
+            .persistent()
+            .get::<DataKey, AnalyticsRecord>(&DataKey::AnalyticsRecord(record_id))
+            .ok_or(Error::RecordNotFound)
+    }
+
+    /// Get the total number of analytics records
+    pub fn get_analytics_record_count(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AnalyticsRecordCount)
+            .unwrap_or(0u32)
+    }
 }
 
 #[cfg(test)]
@@ -850,6 +995,91 @@ mod tests {
     }
 
     #[test]
+    fn test_get_fee_revenue_page() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, contract_id) = setup_test(&env);
+        let client = TreasuryAnalyticsContractClient::new(&env, &contract_id);
+
+        let token = Address::generate(&env);
+
+        // Insert 7 records
+        for i in 0u32..7 {
+            env.ledger().set_timestamp(1000 + (i as u64) * 100);
+            client.record_fee_revenue(&token, &(100 * (i as i128 + 1)), &symbol_short!("test"));
+        }
+
+        // First page: offset=0, limit=3 → records 0,1,2
+        let page1 = client.get_fee_revenue_page(&0, &3);
+        assert_eq!(page1.len(), 3);
+        assert_eq!(page1.get(0).unwrap().amount, 100);
+        assert_eq!(page1.get(2).unwrap().amount, 300);
+
+        // Second page: offset=3, limit=3 → records 3,4,5
+        let page2 = client.get_fee_revenue_page(&3, &3);
+        assert_eq!(page2.len(), 3);
+        assert_eq!(page2.get(0).unwrap().amount, 400);
+        assert_eq!(page2.get(2).unwrap().amount, 600);
+
+        // Third page: offset=6, limit=3 → record 6 only (partial page)
+        let page3 = client.get_fee_revenue_page(&6, &3);
+        assert_eq!(page3.len(), 1);
+        assert_eq!(page3.get(0).unwrap().amount, 700);
+
+        // Offset past end → empty
+        let empty = client.get_fee_revenue_page(&100, &10);
+        assert_eq!(empty.len(), 0);
+
+        // limit exceeds MAX_PAGE_SIZE (50) — returns at most 50 records
+        // We only have 7 records so we still get 7 back, but internally limit is clamped
+        let capped = client.get_fee_revenue_page(&0, &9999);
+        assert_eq!(capped.len(), 7); // all 7 fit within the clamped MAX_PAGE_SIZE of 50
+    }
+
+    #[test]
+    fn test_get_referral_payout_page() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, contract_id) = setup_test(&env);
+        let client = TreasuryAnalyticsContractClient::new(&env, &contract_id);
+
+        let token = Address::generate(&env);
+        let referrer = Address::generate(&env);
+
+        // Insert 6 records
+        for i in 0u32..6 {
+            env.ledger().set_timestamp(1000 + (i as u64) * 100);
+            client.record_referral_payout(&referrer, &token, &(50 * (i as i128 + 1)));
+        }
+
+        // First page: offset=0, limit=2 → records 0,1
+        let page1 = client.get_referral_payout_page(&0, &2);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1.get(0).unwrap().amount, 50);
+        assert_eq!(page1.get(1).unwrap().amount, 100);
+
+        // Middle page: offset=2, limit=2 → records 2,3
+        let page2 = client.get_referral_payout_page(&2, &2);
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2.get(0).unwrap().amount, 150);
+        assert_eq!(page2.get(1).unwrap().amount, 200);
+
+        // Last page: offset=4, limit=2 → records 4,5
+        let page3 = client.get_referral_payout_page(&4, &2);
+        assert_eq!(page3.len(), 2);
+        assert_eq!(page3.get(0).unwrap().amount, 250);
+        assert_eq!(page3.get(1).unwrap().amount, 300);
+
+        // Offset past end → empty
+        let empty = client.get_referral_payout_page(&100, &5);
+        assert_eq!(empty.len(), 0);
+
+        // limit exceeds MAX_PAGE_SIZE — still returns all 6 because 6 < 50
+        let capped = client.get_referral_payout_page(&0, &9999);
+        assert_eq!(capped.len(), 6);
+    }
+
+    #[test]
     fn test_comprehensive_analytics_flow() {
         let env = Env::default();
         env.mock_all_auths();
@@ -884,5 +1114,60 @@ mod tests {
         assert_eq!(client.get_referral_payout_count(), 2);
         assert_eq!(client.get_insurance_reserve_count(), 1);
         assert_eq!(client.get_treasury_metrics_count(), 1);
+    }
+
+    #[test]
+    fn test_analytics_integrity_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, contract_id) = setup_test(&env);
+        let client = TreasuryAnalyticsContractClient::new(&env, &contract_id);
+
+        let report = AnalyticsReport {
+            total_fee_revenue: 5000,
+            total_referral_payouts: 500,
+            total_insurance_reserves: 100000,
+            net_treasury_growth: 4500,
+            report_timestamp: 1000,
+            period_start: 0,
+            period_end: 1000,
+        };
+
+        let record_id = client.record_analytics(&report).unwrap();
+        assert_eq!(record_id, 0);
+
+        let is_valid = client.verify_analytics_integrity(&record_id).unwrap();
+        assert!(is_valid);
+
+        let retrieved = client.get_analytics_record(&record_id).unwrap();
+        assert_eq!(retrieved.record_data.total_fee_revenue, 5000);
+        assert_eq!(retrieved.record_data.total_referral_payouts, 500);
+        assert_eq!(retrieved.record_data.net_treasury_growth, 4500);
+    }
+
+    #[test]
+    fn test_analytics_multiple_records() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_, contract_id) = setup_test(&env);
+        let client = TreasuryAnalyticsContractClient::new(&env, &contract_id);
+
+        for i in 0u32..3 {
+            let report = AnalyticsReport {
+                total_fee_revenue: 1000 * (i as i128 + 1),
+                total_referral_payouts: 100 * (i as i128 + 1),
+                total_insurance_reserves: 50000,
+                net_treasury_growth: 900 * (i as i128 + 1),
+                report_timestamp: 1000 + (i as u64) * 100,
+                period_start: i as u64 * 100,
+                period_end: (i as u64 + 1) * 100,
+            };
+            let record_id = client.record_analytics(&report).unwrap();
+            assert_eq!(record_id, i);
+            let is_valid = client.verify_analytics_integrity(&record_id).unwrap();
+            assert!(is_valid);
+        }
+
+        assert_eq!(client.get_analytics_record_count(), 3);
     }
 }

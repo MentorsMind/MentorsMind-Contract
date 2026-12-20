@@ -23,7 +23,6 @@
 //! cryptographic verification, selective redaction, consent management,
 //! and role-based access control.
 #![no_std]
-#![allow(deprecated)] // Temporarily allow deprecated Events::publish until we migrate to #[contractevent]
 
 use shared::{
     compute_justice_intervention, ensure_dispute_independence as shared_ensure_dispute_independence,
@@ -65,6 +64,12 @@ const MIN_RESOLUTION_DELAY_SECS: u64 = 24 * 60 * 60;
 
 /// Appeal period after an original resolution during which an appeal may be
 /// submitted and a second arbitrator may override the decision.
+///
+/// The deadline is `resolved_at + APPEAL_PERIOD_SECS` of the original
+/// resolution, and it is inclusive: an action is rejected with
+/// `AppealPeriodExpired` only when `now > deadline`, so one made exactly at the
+/// deadline is still accepted. The same deadline applies both to submitting the
+/// appeal and to the appeal arbitrator submitting the new resolution.
 const APPEAL_PERIOD_SECS: u64 = 72 * 3600;
 
 // ─── Domain types ─────────────────────────────────────────────────────────────
@@ -1141,6 +1146,15 @@ impl DisputeEvidenceContract {
         Ok(())
     }
 
+    /// Picks an appeal arbitrator other than `original_arbitrator`.
+    ///
+    /// The configured governance contract is trusted as the arbitrator
+    /// registry. This contract does not itself check an `ARBITRATOR` role: any
+    /// address returned by `select_arbitrator`, or listed by
+    /// `list_arbitrators_page`, is accepted as long as it differs from the
+    /// original arbitrator. The list is scanned only when `select_arbitrator`
+    /// returns the original one, and `NoAlternativeArbitrator` is returned if
+    /// no other address is found.
     fn select_appeal_arbitrator(
         env: &Env,
         governance: &Address,

@@ -2,6 +2,12 @@
 //!
 //! Protects against attackers replaying recorded session data to fake session completion,
 //! manipulating session content, or bypassing verification systems.
+//!
+//! Content hashes are compared with [`verify_content_checksum`]; use it rather
+//! than adding another hash-equality helper. The similarly named
+//! `content_authentication.rs` (watermarks and ownership proofs) defines no
+//! function of the same name, and it is not declared in `lib.rs`, so it is not
+//! part of the compiled crate.
 
 use soroban_sdk::{contracttype, BytesN, Symbol};
 
@@ -148,6 +154,15 @@ mod tests {
         assert!(!validate_session_nonce(42, 42, true));
         assert!(!validate_session_nonce(42, 99, false));
         assert!(!validate_session_nonce(0, 0, false));
+    }
+
+    #[test]
+    fn test_used_nonce_rejected_even_when_it_matches() {
+        // Valid, matching nonce that is already marked used must be rejected.
+        assert!(!validate_session_nonce(7, 7, true));
+        assert!(!validate_session_nonce(1, 1, true));
+        // Same nonce when unused is accepted.
+        assert!(validate_session_nonce(7, 7, false));
     }
 
     #[test]

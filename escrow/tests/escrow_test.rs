@@ -2,7 +2,7 @@
 
 use mentorminds_escrow::{EscrowContract, EscrowContractClient, EscrowStatus};
 use shared::{
-    RollbackJustification, RollbackScope, ROLLBACK_COMMUNITY_REVIEW_SECS,
+    GasEstimate, RollbackJustification, RollbackScope, ROLLBACK_COMMUNITY_REVIEW_SECS,
     ROLLBACK_MAX_WINDOW_SECS,
 };
 use soroban_sdk::{
@@ -88,6 +88,9 @@ impl TestFixture {
     fn token(&self) -> TokenClient<'_> {
         TokenClient::new(&self.env, &self.token_address)
     }
+    /// Asset admin client for minting extra balance mid-test. It is in use (see
+    /// `test_three_failures_then_emergency_release_succeeds`), so the
+    /// `dead_code` suppression below is no longer needed.
     #[allow(dead_code)]
     fn sac(&self) -> StellarAssetClient<'_> {
         StellarAssetClient::new(&self.env, &self.token_address)
@@ -544,17 +547,12 @@ fn test_estimate_release_escrow_cost_within_tolerance_of_actual() {
     f.client().release_funds(&f.learner, &id);
     let actual = f.env.budget().cpu_instruction_cost();
 
-    let diff = if actual > estimate.base_instructions {
-        actual - estimate.base_instructions
-    } else {
-        estimate.base_instructions - actual
-    };
-    let tolerance = actual / 5;
     assert!(
-        diff <= tolerance,
-        "estimate {} vs actual {} exceeds 20% tolerance",
+        GasEstimate::is_accurate(estimate.base_instructions, actual),
+        "estimate {} vs actual {} exceeds {} bps tolerance",
         estimate.base_instructions,
-        actual
+        actual,
+        GasEstimate::DEFAULT_TOLERANCE_BPS
     );
 }
 

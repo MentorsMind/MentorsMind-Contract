@@ -76,6 +76,17 @@ pub fn render_markdown(report: &MigrationReport) -> String {
         md.push('\n');
     }
 
+    if !report.diagnostics.is_empty() {
+        md.push_str("### 🟡 Scanner Diagnostics\n\n");
+        for diagnostic in &report.diagnostics {
+            md.push_str(&format!(
+                "- **[{}]** **[{}]** {}\n",
+                diagnostic.code, diagnostic.contract, diagnostic.description
+            ));
+        }
+        md.push('\n');
+    }
+
     if !compatible.is_empty() {
         md.push_str("### 🟢 Compatible Changes\n\n");
         for d in &compatible {
@@ -87,7 +98,7 @@ pub fn render_markdown(report: &MigrationReport) -> String {
         md.push('\n');
     }
 
-    if report.diffs.is_empty() {
+    if report.diffs.is_empty() && report.diagnostics.is_empty() {
         md.push_str("_No storage schema changes detected between these versions._\n");
     }
 
@@ -123,9 +134,54 @@ pub fn print_summary(report: &MigrationReport) {
         println!("  {} [{}] {} — {}", icon, d.contract, d.type_name, d.description);
     }
 
+    for diagnostic in &report.diagnostics {
+        println!(
+            "  🟡 [{}] {} — {}",
+            diagnostic.code, diagnostic.contract, diagnostic.description
+        );
+    }
+
     if report.is_safe {
         println!("\n✅  Safe to upgrade.");
     } else {
         println!("\n❌  Migration required before upgrade.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::differ::diff;
+    use crate::types::{SchemaDiagnostic, SchemaSnapshot};
+
+    #[test]
+    fn migration_report_includes_no_schema_diagnostics() {
+        let baseline = SchemaSnapshot {
+            version: "v1".into(),
+            captured_at: "now".into(),
+            ref_name: "main".into(),
+            sha: "old".into(),
+            contracts: vec![],
+            diagnostics: vec![],
+        };
+        let current = SchemaSnapshot {
+            version: "v2".into(),
+            captured_at: "now".into(),
+            ref_name: "main".into(),
+            sha: "new".into(),
+            contracts: vec![],
+            diagnostics: vec![SchemaDiagnostic {
+                code: "WARN_NO_SCHEMA".into(),
+                contract: "stub-contract".into(),
+                description: "No schema is registered.".into(),
+            }],
+        };
+
+        let report = diff(&baseline, &current);
+        let markdown = render_markdown(&report);
+        assert_eq!(report.warning_count, 1);
+        assert!(markdown.contains("WARN_NO_SCHEMA"));
+        assert!(markdown.contains("stub-contract"));
+        assert!(markdown.contains("| 🟡 Warning | 1 |"));
     }
 }

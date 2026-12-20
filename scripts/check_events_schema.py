@@ -17,8 +17,8 @@ The check fails when:
   * an event symbol has no entry under its contract in events_schema.json,
   * a schema entry is malformed (see the "format" key in events_schema.json).
 
-Schema entries with no matching `evt_*` helper are reported as warnings only:
-several contracts still publish events directly without a shared helper.
+Schema entries with no matching `evt_*` helper are errors: every schema event
+must correspond to an `evt_*` helper in events.rs (and vice versa).
 
 Usage: python3 scripts/check_events_schema.py [--events PATH] [--schema PATH]
 """
@@ -162,9 +162,10 @@ def main():
     for contract, entry in schema_contracts.items():
         for symbol in entry.get("events", {}) if isinstance(entry, dict) else {}:
             if (contract, symbol) not in documented:
-                warning(args.schema,
-                        f"'{contract}.{symbol}' has no evt_* helper in {args.events} "
-                        f"(emitted directly by the contract?)")
+                error(args.schema, None,
+                      f"'{contract}.{symbol}' has no matching evt_* helper in {args.events}; "
+                      f"remove the stale schema entry or add the helper")
+                errors += 1
 
     if errors:
         print(f"\nevents schema check FAILED with {errors} error(s).")

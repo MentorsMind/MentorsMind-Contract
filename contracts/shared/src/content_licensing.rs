@@ -3,6 +3,10 @@
 /// Implements flexible permission management with granular access control,
 /// revenue sharing mechanisms, and transparent license tracking to enable
 /// fair compensation for content creators.
+///
+/// Status: this module is not declared in `lib.rs`, so it is not part of the
+/// compiled crate and contracts cannot call it. Its functions only compute and
+/// return values; none of them stores data or checks authorization.
 
 use soroban_sdk::{symbol_short as symbol, Address, Env, Symbol, Vec};
 

@@ -31,5 +31,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Check every event in events.rs has a schema entry
+      # Bidirectional check: every evt_* helper in events.rs must have a schema
+      # entry, and every schema entry must have a matching evt_* helper.
+      - name: Check event schema and code are in sync (bidirectional)
         run: python3 scripts/check_events_schema.py

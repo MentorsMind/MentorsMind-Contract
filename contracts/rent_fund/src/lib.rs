@@ -1,7 +1,15 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
 };
+
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    /// The rent fund pool cannot cover the requested topup.
+    InsufficientRentFunds = 1,
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -35,6 +43,8 @@ pub enum DataKey {
     AlertThresholdMonths,
     /// Estimated monthly rent cost per contract (stroops).
     MonthlyRentEstimate(Address),
+    /// Total pool balance (stroops) available to cover auto-topups.
+    PoolBalance,
 }
 
 // ---------------------------------------------------------------------------
@@ -44,6 +54,7 @@ pub enum DataKey {
 const EVT_RENT_LOW: Symbol = symbol_short!("RENT_LOW");
 const EVT_DEPOSIT: Symbol = symbol_short!("DEPOSIT");
 const EVT_TOPUP: Symbol = symbol_short!("TOPUP");
+const EVT_POOL_FUNDED: Symbol = symbol_short!("POOLFUND");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -92,6 +103,25 @@ impl RentFund {
             .publish((EVT_DEPOSIT, contract_address), (funder, xlm_amount));
     }
 
+    /// Add XLM to the shared pool that funds auto-topups.
+    pub fn fund_pool(env: Env, funder: Address, xlm_amount: i128) {
+        funder.require_auth();
+        assert!(xlm_amount > 0, "amount must be positive");
+        let pool = Self::get_pool_balance(env.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolBalance, &(pool + xlm_amount));
+        env.events().publish((EVT_POOL_FUNDED,), (funder, xlm_amount));
+    }
+
+    /// Total balance of the pool that funds auto-topups.
+    pub fn get_pool_balance(env: Env) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PoolBalance)
+            .unwrap_or(0)
+    }
+
     /// Check rent health for a contract.
     pub fn check_rent_health(env: Env, contract_address: Address) -> RentHealth {
         let balance: i128 = env
@@ -125,9 +155,12 @@ impl RentFund {
         }
     }
 
-    /// Auto-topup: anyone can call; transfers from fund if balance < threshold.
+    /// Auto-topup: anyone can call; transfers from the pool if balance < threshold.
     /// Returns true if topup occurred.
-    pub fn auto_topup(env: Env, contract_address: Address) -> bool {
+    ///
+    /// Fails with `Error::InsufficientRentFunds` (moving nothing) when the pool
+    /// balance cannot cover the topup amount.
+    pub fn auto_topup(env: Env, contract_address: Address) -> Result<bool, Error> {
         let balance: i128 = env
             .storage()
             .persistent()
@@ -141,10 +174,17 @@ impl RentFund {
             .unwrap_or(DEFAULT_MONTHLY_RENT_STROOPS * 3);
 
         if balance >= threshold {
-            return false;
+            return Ok(false);
         }
 
         let topup_amount = threshold - balance + DEFAULT_MONTHLY_RENT_STROOPS;
+        let pool = Self::get_pool_balance(env.clone());
+        if pool < topup_amount {
+            return Err(Error::InsufficientRentFunds);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolBalance, &(pool - topup_amount));
         let new_balance = balance + topup_amount;
         env.storage()
             .persistent()
@@ -156,7 +196,7 @@ impl RentFund {
         env.events()
             .publish((EVT_TOPUP, contract_address), topup_amount);
 
-        true
+        Ok(true)
     }
 
     /// Set the auto-topup threshold for a contract (admin only).
@@ -188,6 +228,36 @@ impl RentFund {
         env.storage()
             .persistent()
             .set(&DataKey::MonthlyRentEstimate(contract_address), &estimate);
+    }
+
+    /// Update the monthly rent estimate for a contract (admin only).
+    ///
+    /// Call this when Stellar ledger storage pricing changes so `RentHealth`
+    /// and auto-topup triggers use current figures. Emits `RentEstimateUpdated`
+    /// with `(old_estimate, new_estimate)`.
+    pub fn update_rent_estimate(
+        env: Env,
+        admin: Address,
+        contract_address: Address,
+        new_monthly_stroops: i128,
+    ) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().persistent().get(&DataKey::Admin).expect("not initialised");
+        assert!(admin == stored_admin, "not admin");
+        assert!(new_monthly_stroops > 0, "estimate must be positive");
+
+        let key = DataKey::MonthlyRentEstimate(contract_address.clone());
+        let old: i128 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(DEFAULT_MONTHLY_RENT_STROOPS);
+        env.storage().persistent().set(&key, &new_monthly_stroops);
+
+        env.events().publish(
+            (Symbol::new(&env, "RentEstimateUpdated"), contract_address),
+            (old, new_monthly_stroops),
+        );
     }
 
     /// Get the current balance for a contract.
@@ -295,12 +365,61 @@ mod tests {
         let client2 = RentFundClient::new(&env, &contract_id2);
         client2.init(&admin);
         client2.set_auto_topup_threshold(&admin, &contract_addr, &5_000_000);
-        // Deposit 2M
+        // Deposit 2M and fund the pool
         client2.deposit_rent(&funder, &contract_addr, &2_000_000);
+        client2.fund_pool(&funder, &10_000_000);
         // Auto-topup should add (5M - 2M + 1M) = 4M
         let topped = client2.auto_topup(&contract_addr);
         assert!(topped);
         assert_eq!(client2.get_balance(&contract_addr), 6_000_000);
+        assert_eq!(client2.get_pool_balance(), 6_000_000);
+    }
+
+    #[test]
+    fn test_auto_topup_fails_when_pool_insufficient() {
+        let (env, _cid, contract_addr, funder) = setup();
+        let admin = Address::generate(&env);
+        let cid2 = env.register(RentFund, ());
+        let c = RentFundClient::new(&env, &cid2);
+        c.init(&admin);
+        c.set_auto_topup_threshold(&admin, &contract_addr, &5_000_000);
+        c.deposit_rent(&funder, &contract_addr, &2_000_000);
+        // Needs 4M, pool only holds 1M.
+        c.fund_pool(&funder, &1_000_000);
+
+        let result = c.try_auto_topup(&contract_addr);
+        assert_eq!(result, Err(Ok(Error::InsufficientRentFunds)));
+        // No funds moved.
+        assert_eq!(c.get_balance(&contract_addr), 2_000_000);
+        assert_eq!(c.get_pool_balance(), 1_000_000);
+    }
+
+    #[test]
+    fn test_update_rent_estimate_changes_health() {
+        let (env, _cid, contract_addr, funder) = setup();
+        let admin = Address::generate(&env);
+        let cid2 = env.register(RentFund, ());
+        let c = RentFundClient::new(&env, &cid2);
+        c.init(&admin);
+        c.deposit_rent(&funder, &contract_addr, &3_000_000);
+        assert_eq!(c.check_rent_health(&contract_addr).estimated_months_remaining, 3);
+
+        // Pricing rises: 1.5M per month -> 2 months left.
+        c.update_rent_estimate(&admin, &contract_addr, &1_500_000);
+        assert_eq!(c.check_rent_health(&contract_addr).estimated_months_remaining, 2);
+
+        // Pricing drops: 500k per month -> 6 months left.
+        c.update_rent_estimate(&admin, &contract_addr, &500_000);
+        assert_eq!(c.check_rent_health(&contract_addr).estimated_months_remaining, 6);
+    }
+
+    #[test]
+    #[should_panic(expected = "not admin")]
+    fn test_update_rent_estimate_requires_admin() {
+        let (env, cid, contract_addr, _funder) = setup();
+        let client = RentFundClient::new(&env, &cid);
+        let intruder = Address::generate(&env);
+        client.update_rent_estimate(&intruder, &contract_addr, &500_000);
     }
 
     #[test]

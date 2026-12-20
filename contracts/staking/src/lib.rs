@@ -1,5 +1,4 @@
 #![no_std]
-#![allow(deprecated)] // Temporarily allow deprecated Events::publish until we migrate to #[contractevent]
 
 use shared::events::{
     emit_staking_event, evt_staking_staked, evt_staking_unstaked, evt_staking_admin_proposed,
@@ -18,7 +17,8 @@ use shared::{
     SnapshotMeta, StakeRecord, StakedEventData, StakingActionRecord, StateSnapshot,
     StateVerificationReport, SuspiciousPatternFlag, TokenomicsAuditResult, Validator,
     EMERGENCY_THRESHOLD, MAX_SNAPSHOTS, MIN_POSITION_DELTA_SECS, MIN_STAKING_DURATION_SECS,
-    PATTERN_DETECTION_WINDOW, REWARD_LOCKUP_SECS, REWARD_MULTIPLIER_MIN_BPS,
+    PATTERN_DETECTION_WINDOW, REWARD_LOCKUP_SECS, REWARD_MULTIPLIER_MAX_BPS,
+    REWARD_MULTIPLIER_MIN_BPS, validate_multiplier_bounds,
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env,
@@ -56,6 +56,7 @@ pub enum Error {
     NoClaimableRewards = 21,
     MinDurationNotReached = 22,
     SnapshotNotFound = 23,
+    VelocityRiskDetected = 24,
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +106,9 @@ const MAX_FINANCIAL_AMOUNT: i128 = 1_000_000_000_000_000; // 100M tokens @ 7 dec
 /// which trades the anti-dilution guarantee for real pagination.
 const MAX_STAKERS_PER_SNAPSHOT: u32 = 500;
 
+/// Retain flagged velocity reports for post-hoc economic audits.
+const VELOCITY_REPORT_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
+
 // ---------------------------------------------------------------------------
 // Economic Protection & Sustainability Constants
 // ---------------------------------------------------------------------------
@@ -134,6 +138,8 @@ const EXIT_COORDINATION_THRESHOLD: u32 = 10;
 // ---------------------------------------------------------------------------
 // Storage keys
 // ---------------------------------------------------------------------------
+
+type DistributionEpoch = u64;
 
 #[contracttype]
 #[derive(Clone)]
@@ -230,7 +236,12 @@ pub enum DataKey {
     StakerActionLogIndex(Address),
     /// RewardLockup entry for (staker, epoch) — contains the scaled
     /// reward amount and its unlock timestamp.
-    StakerRewardLockup(Address, u64),
+    StakerRewardLockup(Address, DistributionEpoch),
+    /// Dense index of all currently pending reward lockups.
+    PendingDistributionIndex(u32),
+    /// Reverse lookup used to remove a pending lockup from the dense index.
+    PendingDistributionPosition(Address, DistributionEpoch),
+    PendingDistributionCount,
     /// The highest epoch for which a RewardLockup has already been
     /// recorded for `staker` — avoids double-writing on re-settlement.
     StakerLockupSettledUntil(Address),
@@ -269,6 +280,10 @@ pub enum DataKey {
     EcosystemHealthIndicators,
     /// Last velocity/concentration audit report.
     EconomicVelocityReport,
+    /// Flagged velocity report retained for a specific staker and timestamp.
+    VelocityReport(Address, u64),
+    /// Timestamp index for pruning a staker's retained velocity reports.
+    VelocityReportTimestamps(Address),
     /// Last correlated multi-vector threat report.
     MultiVectorThreatReport,
 }
@@ -418,6 +433,9 @@ impl StakingContract {
     ) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
+        }
+        if !validate_multiplier_bounds(REWARD_MULTIPLIER_MIN_BPS, REWARD_MULTIPLIER_MAX_BPS) {
+            return Err(Error::InvalidState);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::MNTToken, &mnt_token);
@@ -770,6 +788,10 @@ impl StakingContract {
         }
 
         mentor.require_auth();
+
+        if Self::velocity_flag_active(&env, &mentor, env.ledger().timestamp()) {
+            return Err(Error::VelocityRiskDetected);
+        }
 
         let mnt_token: Address = env
             .storage()
@@ -1252,6 +1274,15 @@ impl StakingContract {
             .persistent()
             .get(&DataKey::Stake(mentor))
             .ok_or(Error::NoStakeFound)
+    }
+
+    /// Return the current staked amount for `staker`, or zero when unstaked.
+    pub fn get_staked_balance(env: Env, staker: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get::<_, StakeRecord>(&DataKey::Stake(staker))
+            .map(|record| record.amount)
+            .unwrap_or(0)
     }
 
     /// Get the staking tier for a mentor without deserializing the full StakeRecord.
@@ -1843,6 +1874,7 @@ impl StakingContract {
                         .expect("Overflow");
                     lockup.claimed = true;
                     env.storage().persistent().set(&key, &lockup);
+                    Self::remove_pending_distribution(&env, &staker, epoch);
                 }
             }
         }
@@ -2410,9 +2442,13 @@ impl StakingContract {
                             unlocks_at,
                             claimed: false,
                         };
+                        let lockup_key = DataKey::StakerRewardLockup(staker.clone(), epoch);
+                        if !env.storage().persistent().has(&lockup_key) {
+                            Self::add_pending_distribution(env, staker, epoch);
+                        }
                         env.storage()
                             .persistent()
-                            .set(&DataKey::StakerRewardLockup(staker.clone(), epoch), &lockup);
+                            .set(&lockup_key, &lockup);
                         env.events().publish(
                             (
                                 Symbol::new(env, "reward_lockup"),
@@ -2436,6 +2472,112 @@ impl StakingContract {
                 .persistent()
                 .set(&DataKey::StakerNextClaimEpoch(staker.clone()), &epoch);
         }
+    }
+
+    fn add_pending_distribution(env: &Env, staker: &Address, epoch: DistributionEpoch) {
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingDistributionCount)
+            .unwrap_or(0);
+        env.storage().persistent().set(
+            &DataKey::PendingDistributionIndex(count),
+            &(staker.clone(), epoch),
+        );
+        env.storage().persistent().set(
+            &DataKey::PendingDistributionPosition(staker.clone(), epoch),
+            &count,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingDistributionCount, &count.checked_add(1).expect("Overflow"));
+    }
+
+    fn remove_pending_distribution(env: &Env, staker: &Address, epoch: DistributionEpoch) {
+        let position_key = DataKey::PendingDistributionPosition(staker.clone(), epoch);
+        let Some(position) = env.storage().persistent().get::<_, u32>(&position_key) else {
+            return;
+        };
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingDistributionCount)
+            .unwrap_or(0);
+        if count == 0 || position >= count {
+            return;
+        }
+
+        let last_position = count - 1;
+        if position != last_position {
+            if let Some((last_staker, last_epoch)) = env
+                .storage()
+                .persistent()
+                .get::<_, (Address, DistributionEpoch)>(
+                    &DataKey::PendingDistributionIndex(last_position),
+                )
+            {
+                env.storage().persistent().set(
+                    &DataKey::PendingDistributionIndex(position),
+                    &(last_staker.clone(), last_epoch),
+                );
+                env.storage().persistent().set(
+                    &DataKey::PendingDistributionPosition(last_staker, last_epoch),
+                    &position,
+                );
+            }
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PendingDistributionIndex(last_position));
+        env.storage().persistent().remove(&position_key);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingDistributionCount, &last_position);
+    }
+
+    /// Number of currently unclaimed reward lockups across all stakers.
+    pub fn get_pending_distribution_count(env: Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingDistributionCount)
+            .unwrap_or(0)
+    }
+
+    /// Paginated pending reward lockups across all stakers.
+    /// `limit` is capped to `MAX_PAGE_SIZE` by the shared pagination helper.
+    pub fn get_pending_distributions_page(
+        env: Env,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<(Address, RewardLockup)> {
+        let count = Self::get_pending_distribution_count(env.clone());
+        let (start, end) = Pagination::bounds(count, offset, limit);
+        let mut result = Vec::new(&env);
+
+        for index in start..end {
+            if let Some((staker, epoch)) = env
+                .storage()
+                .persistent()
+                .get::<_, (Address, DistributionEpoch)>(
+                    &DataKey::PendingDistributionIndex(index),
+                )
+            {
+                if let Some(lockup) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, RewardLockup>(&DataKey::StakerRewardLockup(
+                        staker.clone(),
+                        epoch,
+                    ))
+                {
+                    if !lockup.claimed {
+                        result.push_back((staker, lockup));
+                    }
+                }
+            }
+        }
+
+        result
     }
 
     /// Look up the RewardLockup for (staker, epoch), if any.
@@ -3197,6 +3339,7 @@ impl StakingContract {
     /// detect artificial scarcity, hoarding, and velocity manipulation.
     pub fn audit_token_velocity(
         env: Env,
+        staker: Address,
         observed_volume: i128,
         concentration_bps: u32,
     ) -> Result<EconomicVelocityReport, Error> {
@@ -3210,6 +3353,18 @@ impl StakingContract {
             observed_volume,
             concentration_bps,
         );
+        let now = env.ledger().timestamp();
+        let mut timestamps = Self::prune_velocity_reports(&env, &staker, now);
+        if report.stabilization_required {
+            env.storage()
+                .persistent()
+                .set(&DataKey::VelocityReport(staker.clone(), now), &report);
+            timestamps.push_back(now);
+            env.storage().persistent().set(
+                &DataKey::VelocityReportTimestamps(staker),
+                &timestamps,
+            );
+        }
         env.storage()
             .persistent()
             .set(&DataKey::EconomicVelocityReport, &report);
@@ -3227,6 +3382,66 @@ impl StakingContract {
             );
         }
         Ok(report)
+    }
+
+    /// Remove retained velocity reports older than the configured audit window.
+    pub fn cleanup_velocity_reports(env: Env, staker: Address) -> u32 {
+        let now = env.ledger().timestamp();
+        let previous: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReportTimestamps(staker.clone()))
+            .unwrap_or_else(|| Vec::new(&env));
+        let retained = Self::prune_velocity_reports(&env, &staker, now);
+        previous.len().saturating_sub(retained.len())
+    }
+
+    fn prune_velocity_reports(env: &Env, staker: &Address, now: u64) -> Vec<u64> {
+        let cutoff = now.saturating_sub(VELOCITY_REPORT_RETENTION_SECS);
+        let previous: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReportTimestamps(staker.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        let mut retained = Vec::new(env);
+        for timestamp in previous.iter() {
+            if timestamp >= cutoff {
+                retained.push_back(timestamp);
+            } else {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::VelocityReport(staker.clone(), timestamp));
+            }
+        }
+        if retained.is_empty() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::VelocityReportTimestamps(staker.clone()));
+        } else {
+            env.storage()
+                .persistent()
+                .set(&DataKey::VelocityReportTimestamps(staker.clone()), &retained);
+        }
+        retained
+    }
+
+    fn velocity_flag_active(env: &Env, staker: &Address, now: u64) -> bool {
+        let timestamps: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReportTimestamps(staker.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        for timestamp in timestamps.iter() {
+            if now.checked_sub(timestamp).unwrap_or(0) <= VELOCITY_REPORT_RETENTION_SECS
+                && env
+                    .storage()
+                    .persistent()
+                    .has(&DataKey::VelocityReport(staker.clone(), timestamp))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Combine governance, economic, technical, and social risk signals into
@@ -3835,6 +4050,52 @@ mod test {
     }
 
     #[test]
+    fn test_flagged_velocity_report_is_stored_and_blocks_staking() {
+        let f = Fixture::setup();
+        let staker = Address::generate(&f.env);
+        f.fund(&staker, 200);
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::TotalStaked, &1_000i128);
+
+        let report = f.client().audit_token_velocity(&staker, &600, &4_000);
+        let timestamp = f.env.ledger().timestamp();
+        let stored: EconomicVelocityReport = f
+            .env
+            .storage()
+            .persistent()
+            .get(&DataKey::VelocityReport(staker.clone(), timestamp))
+            .expect("flagged report should be retained");
+        assert!(report.stabilization_required);
+        assert_eq!(stored, report);
+
+        let result = f.client().try_stake(&staker, &100, &30);
+        assert_eq!(result, Err(Ok(Error::VelocityRiskDetected)));
+    }
+
+    #[test]
+    fn test_velocity_report_cleanup_removes_expired_reports() {
+        let f = Fixture::setup();
+        let staker = Address::generate(&f.env);
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::TotalStaked, &1_000i128);
+        let timestamp = f.env.ledger().timestamp();
+        f.client().audit_token_velocity(&staker, &600, &4_000);
+
+        f.env
+            .ledger()
+            .set_timestamp(VELOCITY_REPORT_RETENTION_SECS + 1);
+        assert_eq!(f.client().cleanup_velocity_reports(&staker), 1);
+        assert!(!f.env.storage().persistent().has(&DataKey::VelocityReport(
+            staker.clone(),
+            timestamp
+        )));
+    }
+
+    #[test]
     fn test_distribute_revenue_batch_benchmark() {
         let f = Fixture::setup();
         // create 50 stakers to fit within normal instruction budget if iterating, but we batch 10
@@ -3985,6 +4246,61 @@ mod test {
         assert_eq!(f.client().get_pending_rewards(&staker), 200);
         f.client().claim_rewards(&staker, &f.mnt_id);
         assert_eq!(f.mnt().balance(&staker), 1_000 + 200);
+    }
+
+    #[test]
+    fn test_pending_distributions_page_paginates_across_stakers() {
+        let f = Fixture::setup();
+        f.env.ledger().set_timestamp(0);
+
+        let first = Address::generate(&f.env);
+        let second = Address::generate(&f.env);
+        for staker in [&first, &second] {
+            f.fund(staker, 1_000);
+            f.client().stake(staker, &1_000, &1);
+        }
+
+        fund_treasury_and_distribute(&f, 0);
+        fund_treasury_and_distribute(&f, 200);
+        fund_treasury_and_distribute(&f, 200);
+
+        f.env.ledger().set_timestamp(86_401);
+        f.client().unstake(&first);
+        f.client().unstake(&second);
+
+        assert_eq!(f.client().get_pending_distribution_count(), 4);
+
+        let first_page = f.client().get_pending_distributions_page(&0, &2);
+        assert_eq!(first_page.len(), 2);
+        assert_eq!(first_page.get(0).unwrap().0, first);
+        assert_eq!(first_page.get(0).unwrap().1.epoch_id, 1);
+        assert_eq!(first_page.get(1).unwrap().0, first);
+        assert_eq!(first_page.get(1).unwrap().1.epoch_id, 2);
+
+        let second_page = f.client().get_pending_distributions_page(&2, &2);
+        assert_eq!(second_page.len(), 2);
+        assert_eq!(second_page.get(0).unwrap().0, second);
+        assert_eq!(second_page.get(0).unwrap().1.epoch_id, 1);
+        assert_eq!(second_page.get(1).unwrap().0, second);
+        assert_eq!(second_page.get(1).unwrap().1.epoch_id, 2);
+
+        assert_eq!(
+            f.client()
+                .get_pending_distributions_page(&0, &(shared::MAX_PAGE_SIZE + 1))
+                .len(),
+            4
+        );
+
+        f.env
+            .ledger()
+            .set_timestamp(86_401 + REWARD_LOCKUP_SECS + 1);
+        f.client().claim_rewards(&first, &f.mnt_id);
+
+        assert_eq!(f.client().get_pending_distribution_count(), 2);
+        let remaining = f.client().get_pending_distributions_page(&0, &2);
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining.get(0).unwrap().0, second);
+        assert_eq!(remaining.get(1).unwrap().0, second);
     }
 
     #[test]

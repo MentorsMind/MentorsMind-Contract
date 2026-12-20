@@ -1,7 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token, Address, BytesN, Env, IntoVal, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, token, Address, Bytes, BytesN, Env, IntoVal,
+    Symbol, Vec,
 };
 use shared::{
     l2_finality_reached,
@@ -39,6 +40,8 @@ pub enum DataKey {
     L2Config,
     L2Audit(BytesN<32>),
     ProcessedVAA(BytesN<32>),
+    OperationIndex(u32),
+    ProcessedTxCount,
     WrappedToken,
     TrustedRelayer(Address),
     ProcessedNonce(u32, u64),
@@ -75,12 +78,29 @@ pub struct BridgeMessage {
 pub const CHAIN_ETHEREUM: u32 = 2;
 pub const CHAIN_SOLANA: u32 = 1;
 pub const CHAIN_BSC: u32 = 4;
+pub const MAX_BRIDGE_PAYLOAD_BYTES: u32 = 1024;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    PayloadTooLarge = 1,
+}
 
 #[contract]
 pub struct BridgeReceiver;
 
 #[contractimpl]
 impl BridgeReceiver {
+    /// Receive a raw bridge payload, rejecting payloads larger than the bridge limit.
+    pub fn receive_message(env: Env, payload: Bytes) -> Result<(), Error> {
+        if payload.len() > MAX_BRIDGE_PAYLOAD_BYTES {
+            return Err(Error::PayloadTooLarge);
+        }
+
+        Ok(())
+    }
+
     /// Initialize the bridge contract
     pub fn init(env: Env, admin: Address) {
         let config = BridgeConfig {
@@ -166,7 +186,10 @@ impl BridgeReceiver {
 
         // Also store in config's processed_vaas list for audit
         let mut config = Self::get_config(&env);
+        let index = config.processed_vaas.len();
         config.processed_vaas.push_back(vaa_hash.clone());
+        env.storage().instance().set(&DataKey::OperationIndex(index), &vaa_hash);
+        env.storage().instance().set(&DataKey::ProcessedTxCount, &(index + 1));
         env.storage().instance().set(&DataKey::Config, &config);
 
         // Emit event
@@ -368,6 +391,25 @@ impl BridgeReceiver {
     pub fn get_processed_vaas(env: Env) -> Vec<BytesN<32>> {
         let config = Self::get_config(&env);
         config.processed_vaas
+    }
+
+    pub fn get_processed_tx_count(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::ProcessedTxCount).unwrap_or(0)
+    }
+
+    pub fn get_processed_txs_page(env: Env, offset: u32, limit: u32) -> Vec<BytesN<32>> {
+        const MAX_PAGE_SIZE: u32 = 100;
+        let count = Self::get_processed_tx_count(env.clone());
+        let end = offset.saturating_add(limit.min(MAX_PAGE_SIZE)).min(count);
+        let mut page = Vec::new(&env);
+        let mut index = offset.min(count);
+        while index < end {
+            if let Some(hash) = env.storage().instance().get(&DataKey::OperationIndex(index)) {
+                page.push_back(hash);
+            }
+            index += 1;
+        }
+        page
     }
 
     // Helper functions
@@ -594,9 +636,14 @@ impl BridgeReceiver {
     }
 
     /// Lift isolation for a chain after the cooling-off period.
-    pub fn lift_bridge_chain_isolation(env: Env, admin: Address, chain_id: u32) -> bool {
+    pub fn lift_bridge_chain_isolation(
+        env: Env,
+        admin: Address,
+        chain_id: u32,
+        proposal_id: u32,
+    ) -> bool {
         Self::require_admin(&env, &admin);
-        let result = lift_chain_isolation(&env, chain_id);
+        let result = lift_chain_isolation(&env, chain_id, proposal_id);
 
         if result {
             env.events().publish(
@@ -618,9 +665,23 @@ impl BridgeReceiver {
 #[cfg(test)]
 mod test {
     use super::*;
+    use shared::record_governance_proposal_passed;
     use soroban_sdk::testutils::Address as _;
     use soroban_sdk::testutils::Ledger;
-    use soroban_sdk::BytesN;
+    use soroban_sdk::{Bytes, BytesN};
+
+    #[test]
+    fn test_receive_message_rejects_oversized_payload() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, BridgeReceiver);
+        let client = BridgeReceiverClient::new(&env, &contract_id);
+        let payload = Bytes::from_slice(&env, &[0u8; (MAX_BRIDGE_PAYLOAD_BYTES + 1) as usize]);
+
+        assert_eq!(
+            client.try_receive_message(&payload),
+            Err(Ok(Error::PayloadTooLarge))
+        );
+    }
 
     fn create_wrapped_token(env: &Env, admin: &Address) -> Address {
         env.register_stellar_asset_contract_v2(admin.clone())
@@ -806,13 +867,15 @@ mod test {
         client.emergency_isolate_chain(&admin, &CHAIN_ETHEREUM, &soroban_sdk::Symbol::new(&env, "test"));
         assert!(client.is_bridge_chain_isolated(&CHAIN_ETHEREUM));
 
-        // Cannot lift within 24h cooldown.
-        let lifted = client.lift_bridge_chain_isolation(&admin, &CHAIN_ETHEREUM);
+        // Cannot lift within 24h cooldown, even with governance approval.
+        env.as_contract(&contract_id, || record_governance_proposal_passed(&env, 7));
+        let lifted = client.lift_bridge_chain_isolation(&admin, &CHAIN_ETHEREUM, &7);
         assert!(!lifted);
 
-        // Advance 25 hours.
+        // Advance 25 hours. Governance approval is required.
         env.ledger().with_mut(|l| l.timestamp = 25 * 60 * 60);
-        let lifted = client.lift_bridge_chain_isolation(&admin, &CHAIN_ETHEREUM);
+        assert!(!client.lift_bridge_chain_isolation(&admin, &CHAIN_ETHEREUM, &8));
+        let lifted = client.lift_bridge_chain_isolation(&admin, &CHAIN_ETHEREUM, &7);
         assert!(lifted);
         assert!(!client.is_bridge_chain_isolated(&CHAIN_ETHEREUM));
     }

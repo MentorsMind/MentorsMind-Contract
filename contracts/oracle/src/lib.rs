@@ -7,6 +7,7 @@ use shared::{
     isolate_chain,
     is_chain_isolated,
     lift_chain_isolation,
+    record_governance_proposal_passed,
     record_inconsistency,
     // Validator accountability (#869)
     apply_slash,
@@ -373,7 +374,13 @@ impl OracleContract {
         }
 
         let interactions = Self::_track_mev_interaction(&env, &feeder);
-        let mev_flag = detect_atomic_arbitrage(&env, &feeder, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &feeder,
+            interactions,
+            price,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             panic!("protocol isolation: MEV arbitrage detected");
         }
@@ -462,15 +469,16 @@ impl OracleContract {
             .persistent()
             .get(&key)
             .unwrap_or(Vec::new(&env));
+        // Evict the oldest readings first so the window never exceeds MAX_POINTS.
+        while points.len() >= MAX_POINTS {
+            points.remove(0);
+        }
         points.push_back(PricePoint {
             price,
             timestamp,
             feeder: feeder.clone(),
             submitted_at_ledger: reading_ledger,
         });
-        while points.len() > MAX_POINTS {
-            points.remove(0);
-        }
         env.storage().persistent().set(&key, &points);
         Self::_update_twap(&env, &asset, &points);
 
@@ -627,9 +635,16 @@ impl OracleContract {
 
         let caller = env.invoker();
         let interactions = Self::_track_mev_interaction(&env, &caller);
-        let mev_flag = detect_atomic_arbitrage(&env, &caller, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &caller,
+            interactions,
+            spot,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if mev_flag.risk_score >= MEV_ARBITRAGE_RISK_THRESHOLD {
-            let extraction = compute_mev_redistribution(&env, deviation_bps, &mev_flag);
+            let extraction = compute_mev_redistribution(&env, spot, &mev_flag);
+            Self::_add_to_mev_pool(&env, &asset, extraction.extracted_amount);
             let record = record_mev_monitoring(
                 &env,
                 symbol_short!("oracle"),
@@ -859,10 +874,19 @@ impl OracleContract {
         );
     }
 
-    /// Admin: lift oracle chain isolation after the cooling-off period.
-    pub fn lift_oracle_isolation(env: Env, admin: Address) -> bool {
+    /// Lift oracle chain isolation after the cooling-off period and a
+    /// governance proposal approving re-admission has passed.
+    ///
+    /// Admin authorization alone is not sufficient: `proposal_id` must match
+    /// a proposal recorded as passed by governance.
+    pub fn lift_oracle_isolation(env: Env, admin: Address, proposal_id: u32) -> bool {
         Self::require_admin_or_role(&env, &admin, Symbol::new(&env, "ORACLE_ADMIN"));
-        lift_chain_isolation(&env, 0u32)
+        lift_chain_isolation(&env, 0u32, proposal_id)
+    }
+
+    /// Record that a governance vote passed (called by the governance contract).
+    pub fn record_gov_approval(env: Env, proposal_id: u32) {
+        record_governance_proposal_passed(&env, proposal_id);
     }
 
     /// Query whether the oracle chain is currently isolated.
@@ -967,6 +991,15 @@ impl OracleContract {
             panic!("unauthorized feeder");
         }
 
+        // Reject replay of a proof hash that has already been accepted.
+        // Without this, a single oracle-attested calendar-busy hash could be
+        // reused verbatim to "prove" availability for unrelated slots.
+        let used_key = (symbol_short!("CAL_USED"), proof_hash.clone());
+        if env.storage().persistent().has(&used_key) {
+            panic!("duplicate calendar proof");
+        }
+        env.storage().persistent().set(&used_key, &true);
+
         let key = (symbol_short!("CAL_PRF"), mentor, slot_start);
         env.storage()
             .persistent()
@@ -994,6 +1027,25 @@ impl OracleContract {
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
+
+    /// Accumulate captured MEV into the asset's redistribution pool, which is
+    /// paid out to affected parties by the protocol.
+    fn _add_to_mev_pool(env: &Env, asset: &Symbol, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = (symbol_short!("MEVPOOL"), asset.clone());
+        let pool: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&key, &pool.saturating_add(amount));
+    }
+
+    /// Return the MEV captured so far for `asset`, awaiting redistribution.
+    pub fn get_mev_redistribution_pool(env: Env, asset: Symbol) -> i128 {
+        let key = (symbol_short!("MEVPOOL"), asset);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
 
     fn _track_mev_interaction(env: &Env, caller: &Address) -> u32 {
         let key = (MEV_INTERACTION, caller.clone(), env.ledger().sequence());
@@ -1335,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn test_oracle_isolation_lift_after_cooldown() {
+    fn test_oracle_isolation_lift_requires_governance_approval() {
         let (env, admin, contract_id) = setup();
         env.ledger().set_timestamp(1_000);
         let client = OracleContractClient::new(&env, &contract_id);
@@ -1343,15 +1395,18 @@ mod tests {
         client.isolate_oracle_chain(&admin, &Symbol::new(&env, "test"));
         assert!(client.is_oracle_isolated());
 
-        // Not yet eligible.
-        let lifted = client.lift_oracle_isolation(&admin);
-        assert!(!lifted);
+        // Not yet eligible, and no governance proposal has passed.
+        assert!(!client.lift_oracle_isolation(&admin, &1));
 
-        // Advance past isolation duration.
+        // Advance past isolation duration. Admin alone still cannot lift.
         env.ledger()
             .set_timestamp(1_000 + FEEDER_ISOLATION_DURATION_SECS + 1);
-        let lifted = client.lift_oracle_isolation(&admin);
-        assert!(lifted);
+        assert!(!client.lift_oracle_isolation(&admin, &1));
+        assert!(client.is_oracle_isolated());
+
+        // A passed governance proposal is required to re-admit the chain.
+        client.record_gov_approval(&1);
+        assert!(client.lift_oracle_isolation(&admin, &1));
         assert!(!client.is_oracle_isolated());
     }
 
@@ -1501,6 +1556,46 @@ mod tests {
     }
 
     #[test]
+    fn test_calendar_proof_rejects_stale_timestamp() {
+        let (env, admin, contract_id) = setup();
+        env.ledger().set_timestamp(1_000);
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 1);
+        let mentor = Address::generate(&env);
+        let slot_start = 5_000u64;
+        let proof_hash = BytesN::from_array(&env, &[9u8; 32]);
+
+        client.submit_calendar_proof(&feeders.get(0).unwrap(), &mentor, &slot_start, &proof_hash);
+
+        // Move the ledger clock past MAX_CONFLICT_PROOF_AGE_SECS (24h) after
+        // the proof was issued; it is still hash-correct but must now be
+        // rejected as stale.
+        env.ledger()
+            .set_timestamp(1_000 + shared::MAX_CONFLICT_PROOF_AGE_SECS + 1);
+
+        let result = client.verify_calendar_availability(&mentor, &slot_start, &proof_hash);
+        assert!(!result.within_freshness_window);
+        assert!(!result.valid);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate calendar proof")]
+    fn test_calendar_proof_rejects_duplicate_hash() {
+        let (env, admin, contract_id) = setup();
+        env.ledger().set_timestamp(1_000);
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 1);
+        let mentor_a = Address::generate(&env);
+        let mentor_b = Address::generate(&env);
+        let proof_hash = BytesN::from_array(&env, &[9u8; 32]);
+
+        client.submit_calendar_proof(&feeders.get(0).unwrap(), &mentor_a, &5_000u64, &proof_hash);
+        // Re-using the exact same proof hash for a different mentor/slot is a
+        // replay attempt and must be rejected.
+        client.submit_calendar_proof(&feeders.get(0).unwrap(), &mentor_b, &6_000u64, &proof_hash);
+    }
+
+    #[test]
     fn test_calendar_proof_missing_returns_invalid() {
         let (env, _admin, contract_id) = setup();
         let client = OracleContractClient::new(&env, &contract_id);
@@ -1528,5 +1623,110 @@ mod tests {
         // This must trigger MarketProtectionTriggered intervention
         client.submit_price(&feeders.get(0).unwrap(), &asset, &200, &200);
     }
-}
 
+    // -----------------------------------------------------------------------
+    // validate_conflict_proof tests (#1239)
+    // -----------------------------------------------------------------------
+
+    /// Helper: build a deterministic 32-byte hash from a seed byte.
+    fn make_hash(env: &Env, seed: u8) -> BytesN<32> {
+        let mut arr = [0u8; 32];
+        arr[0] = seed;
+        BytesN::from_array(env, &arr)
+    }
+
+    #[test]
+    fn test_conflict_proof_valid_accepted() {
+        let (env, admin, contract_id) = setup();
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 1);
+
+        let mentor     = Address::generate(&env);
+        let slot_start = 1_000u64;
+        let hash       = make_hash(&env, 0xAB);
+
+        // Set timestamp so issued_at is within freshness window
+        env.ledger().set_timestamp(1_000);
+
+        // Advance past reorg-safe depth
+        env.ledger().with_mut(|l| l.sequence_number = ORACLE_REORG_SAFE_DEPTH + 1);
+
+        client.submit_calendar_proof(&feeders.get(0).unwrap(), &mentor, &slot_start, &hash);
+
+        // Verify within freshness window (same timestamp → age = 0)
+        let proof = client.verify_calendar_availability(&mentor, &slot_start, &hash);
+        assert!(proof.valid, "matching hash within freshness window must be valid");
+        assert!(proof.within_freshness_window, "must report within_freshness_window = true");
+    }
+
+    #[test]
+    fn test_conflict_proof_stale_timestamp_rejected() {
+        let (env, admin, contract_id) = setup();
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 1);
+
+        let mentor     = Address::generate(&env);
+        let slot_start = 2_000u64;
+        let hash       = make_hash(&env, 0xCD);
+
+        // Submit the proof when ledger time == 0
+        env.ledger().set_timestamp(0);
+        env.ledger().with_mut(|l| l.sequence_number = ORACLE_REORG_SAFE_DEPTH + 1);
+        client.submit_calendar_proof(&feeders.get(0).unwrap(), &mentor, &slot_start, &hash);
+
+        // Advance ledger past MAX_CONFLICT_PROOF_AGE_SECS (24 h = 86400 s)
+        let stale_ts = shared::MAX_CONFLICT_PROOF_AGE_SECS + 1;
+        env.ledger().set_timestamp(stale_ts);
+
+        let proof = client.verify_calendar_availability(&mentor, &slot_start, &hash);
+        assert!(!proof.valid, "proof outside freshness window must not be valid");
+        assert!(!proof.within_freshness_window, "must report within_freshness_window = false");
+    }
+
+    #[test]
+    fn test_conflict_proof_wrong_hash_rejected() {
+        let (env, admin, contract_id) = setup();
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 1);
+
+        let mentor     = Address::generate(&env);
+        let slot_start = 3_000u64;
+        let stored_hash   = make_hash(&env, 0x01);
+        let different_hash = make_hash(&env, 0x02);
+
+        env.ledger().set_timestamp(1_000);
+        env.ledger().with_mut(|l| l.sequence_number = ORACLE_REORG_SAFE_DEPTH + 1);
+
+        client.submit_calendar_proof(&feeders.get(0).unwrap(), &mentor, &slot_start, &stored_hash);
+
+        // Verify with a different expected hash — should be rejected even though fresh
+        let proof = client.verify_calendar_availability(&mentor, &slot_start, &different_hash);
+        assert!(!proof.valid, "proof with mismatched hash must not be valid");
+        // The proof is still within the freshness window even if the hash differs
+        assert!(proof.within_freshness_window, "freshness window check is independent of hash match");
+    }
+
+    #[test]
+    fn test_price_points_stay_bounded_at_max_points_after_many_inserts() {
+        let (env, admin, contract_id) = setup();
+        env.ledger().set_timestamp(1_000);
+        let client = OracleContractClient::new(&env, &contract_id);
+        let feeders = add_feeders(&env, &client, &admin, 15);
+        let asset = symbol_short!("XLM");
+
+        for i in 0..15u32 {
+            submit(&env, &client, &feeders.get(i).unwrap(), asset.clone(), 100, 900 + i as u64);
+        }
+
+        let stored: Vec<PricePoint> = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&(symbol_short!("PRICES"), asset.clone()))
+                .unwrap()
+        });
+        assert_eq!(stored.len(), MAX_POINTS);
+        // The five oldest readings (timestamps 900..=904) were evicted.
+        assert_eq!(stored.get(0).unwrap().timestamp, 905);
+        assert_eq!(stored.get(MAX_POINTS - 1).unwrap().timestamp, 914);
+    }
+}

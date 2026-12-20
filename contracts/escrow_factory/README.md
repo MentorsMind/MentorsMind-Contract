@@ -30,6 +30,25 @@ A factory contract for deploying isolated escrow instances using the minimal pro
 
 - `get_escrow_count() -> u64` - Get total number of deployed escrows
 
+## Health Dashboard Reporting
+
+The health dashboard is optional. `initialize` does not take a dashboard address; the admin registers one afterwards with `set_health_dashboard(health_dashboard)`. Calling it again replaces the address.
+
+While a dashboard is registered, each completed deployment calls its `record_metric` function with:
+
+| Field | Value |
+|-------|-------|
+| `name` | `escrow_created` |
+| `category` | `Throughput` |
+| `value` | Total escrows deployed by this factory, including this one |
+
+Things to know:
+
+- With no dashboard registered, deployment proceeds and nothing is reported. Escrows deployed before registration are not reported retroactively, although they are included in later `value` totals.
+- A high-value session is reported when `approve_high_value_session` deploys it, not when `deploy_escrow` queues it for approval.
+- The report is a direct cross-contract call. If it fails, for example because the registered address is not a health dashboard, the whole deployment fails.
+- Only escrow creation is reported.
+
 ## Data Structures
 
 ### EscrowInfo
@@ -62,6 +81,12 @@ pub struct EscrowInfo {
 - Factory admin controls implementation upgrades
 - Session IDs must be unique to prevent conflicts
 - Only admin can upgrade implementation contract
+
+### Sanctions Screening
+
+The factory does not screen for sanctioned parties. `deploy_escrow` does not query the sanctions contract for the mentor or the learner, and the factory has no function for configuring a sanctions contract, either on itself or on the escrow instances it deploys.
+
+Do not treat a successful deployment as evidence that either party passed screening. Integrators that need screening should call `is_sanctioned(address)` on the sanctions contract for both the mentor and the learner before calling `deploy_escrow`. Such an off-chain or caller-side check is not enforced by the factory.
 
 ## Testing
 

@@ -266,6 +266,14 @@ impl HealthDashboardContract {
         stats
     }
 
+    /// Refresh one page of platform statistics. Callers advance `page`
+    /// until all pages have been collected.
+    pub fn refresh_stats_page(env: Env, page: u32, page_size: u32) -> PlatformStats {
+        let page_size = Pagination::clamp_limit(page_size);
+        let offset = page.saturating_mul(page_size);
+        Self::get_platform_stats(env, offset, page_size)
+    }
+
     /// Version registered for a logical contract name in the interface registry.
     pub fn get_contract_version(env: Env, contract_name: Symbol) -> u32 {
         let cfg: Config = env
@@ -470,7 +478,7 @@ impl HealthDashboardContract {
             )
             .unwrap_or(Ok(0))
             .unwrap_or(0);
-        let (start, end) = Pagination::new(offset, limit).bounds(pending_count);
+        let (start, end) = Pagination::bounds(pending_count, offset, limit);
         let mut budget = OperationBudget::new(MAX_PAGE_SIZE);
         for i in start..end {
             if budget.consume().is_err() {
@@ -514,7 +522,7 @@ impl HealthDashboardContract {
             ().into_val(&env),
         );
 
-        // Best-effort pending rewards sum (capped at 50 stakers per call).
+        // Best-effort pending rewards sum for this page of stakers.
         let staker_count: u32 = env
             .try_invoke_contract::<u32, soroban_sdk::Error>(
                 &cfg.staking,
@@ -524,8 +532,12 @@ impl HealthDashboardContract {
             .unwrap_or(Ok(0))
             .unwrap_or(0);
         let mut pending_rewards: i128 = 0;
-        let max_check = if staker_count > 50 { 50 } else { staker_count };
-        for i in 0..max_check {
+        let (staker_start, staker_end) = Pagination::bounds(staker_count, offset, limit);
+        let mut staker_budget = OperationBudget::new(MAX_PAGE_SIZE);
+        for i in staker_start..staker_end {
+            if staker_budget.consume().is_err() {
+                break;
+            }
             if let Ok(Ok(Some(staker))) = env
                 .try_invoke_contract::<Option<Address>, soroban_sdk::Error>(
                     &cfg.staking,
@@ -704,7 +716,7 @@ impl HealthDashboardContract {
         let mut error_count: u32 = 0;
         let mut active_sources: Map<Address, bool> = Map::new(&env);
 
-        let (start, end) = Pagination::new(offset, limit).bounds(page_count);
+        let (start, end) = Pagination::bounds(page_count, offset, limit);
         let mut budget = OperationBudget::new(MAX_PAGE_SIZE);
         'pages: for page_idx in start..end {
             let metrics: Vec<HealthMetric> = env
@@ -827,7 +839,7 @@ impl HealthDashboardContract {
 
         // Escrow ids are 1-based; page over them 0-based.
         let total = u32::try_from(escrow_count).unwrap_or(u32::MAX);
-        let (start, end) = Pagination::new(offset, limit).bounds(total);
+        let (start, end) = Pagination::bounds(total, offset, limit);
         let mut budget = OperationBudget::new(MAX_PAGE_SIZE);
         for idx in start..end {
             if budget.consume().is_err() {
@@ -885,8 +897,8 @@ impl HealthDashboardContract {
 
         let entries: Vec<InterfaceEntry> = env.invoke_contract(
             &cfg.interface_registry,
-            &Symbol::new(env, "list_interfaces"),
-            ().into_val(env),
+            &Symbol::new(env, "list_interfaces_page"),
+            (offset, limit).into_val(env),
         );
         let mut contract_versions: Map<Symbol, u32> = Map::new(env);
         for i in 0..entries.len() {
@@ -956,12 +968,11 @@ impl HealthDashboardContract {
         mentor: &Address,
         dispute_count: u32,
     ) -> u32 {
-        let sessions: Vec<Symbol> = env.invoke_contract(
+        let total_sessions: u32 = env.invoke_contract(
             &cfg.session_registry,
-            &Symbol::new(env, "get_sessions_by_mentor"),
+            &Symbol::new(env, "get_sessions_by_mentor_count"),
             (mentor.clone(),).into_val(env),
         );
-        let total_sessions = sessions.len();
         if total_sessions == 0 {
             return 0;
         }
@@ -1117,6 +1128,18 @@ mod test {
                 version: 2,
             });
             v
+        }
+
+        pub fn list_interfaces_page(
+            env: Env,
+            offset: u32,
+            limit: u32,
+        ) -> Vec<InterfaceEntry> {
+            if offset == 0 && limit > 0 {
+                Self::list_interfaces(env)
+            } else {
+                Vec::new(&env)
+            }
         }
     }
 
@@ -1550,6 +1573,10 @@ mod test {
                     .get(&DisputeMockKey::Sessions(mentor))
                     .unwrap_or(Vec::new(&env))
             }
+
+            pub fn get_sessions_by_mentor_count(env: Env, mentor: Address) -> u32 {
+                Self::get_sessions_by_mentor(env, mentor).len()
+            }
         }
     }
     use dispute_mocks::{
@@ -1820,6 +1847,19 @@ mod test {
         let past_end = client.get_platform_stats(&(MANY_ESCROWS as u32), &10);
         assert_eq!(past_end.active_escrows, 0);
         assert_eq!(past_end.total_value_locked, 0);
+    }
+
+    #[test]
+    fn test_refresh_stats_page_aggregates_multiple_pages() {
+        let (_env, client) = setup_many();
+        let first = client.refresh_stats_page(&0, &MAX_PAGE_SIZE);
+        let second = client.refresh_stats_page(&1, &MAX_PAGE_SIZE);
+        assert_eq!(first.active_escrows, MAX_PAGE_SIZE);
+        assert_eq!(second.active_escrows, 5);
+        assert_eq!(
+            first.total_value_locked + second.total_value_locked,
+            10 * MANY_ESCROWS as i128
+        );
     }
 
     #[test]

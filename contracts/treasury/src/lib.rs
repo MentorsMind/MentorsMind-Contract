@@ -1009,6 +1009,11 @@ impl TreasuryContract {
         Ok(())
     }
 
+    /// Live balance of `token` held by the treasury contract.
+    ///
+    /// Exposed as a public entry point so other contracts (e.g. the grants
+    /// contract enforcing `MAX_GRANT_PCT_BPS`) can query the treasury's
+    /// current holdings cross-contract at allocation time.
     pub fn get_balance(env: Env, token: Address) -> i128 {
         token::Client::new(&env, &token).balance(&env.current_contract_address())
     }
@@ -1069,7 +1074,13 @@ impl TreasuryContract {
         }
         // ─────────────────────────────────────────────────────────────────────────
 
-        let mev_flag = detect_atomic_arbitrage(&env, &admin, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &admin,
+            interactions,
+            0,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             return Err(Error::ReentrancyGuardPaused); // Treat as isolated/blocked
         }
@@ -1097,6 +1108,16 @@ impl TreasuryContract {
             &recipient,
             amount,
         );
+
+        // Score the transfer's impact on the treasury balance. Large outflows
+        // that trip the velocity guard are surfaced as an event for monitors.
+        let velocity = assess_token_velocity(balance_before, amount, 0);
+        if velocity.stabilization_required {
+            env.events().publish(
+                (symbol_short!("treasury"), symbol_short!("velocity")),
+                (token.clone(), recipient.clone(), amount, velocity.velocity_bps),
+            );
+        }
 
         let threshold: i128 = env
             .storage()
@@ -1653,7 +1674,13 @@ impl TreasuryContract {
         }
 
         let interactions = Self::_track_mev_interaction(&env, &admin);
-        let mev_flag = detect_atomic_arbitrage(&env, &admin, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &admin,
+            interactions,
+            0,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             return Err(Error::ReentrancyGuardPaused);
         }
