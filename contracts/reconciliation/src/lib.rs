@@ -31,8 +31,27 @@ pub enum Error {
 // ---------------------------------------------------------------------------
 
 const BPS_DENOM: i128 = 10_000;
-const REFERRAL_REWARD_MENTOR: i128 = 50 * 10_000_000;
-const REFERRAL_REWARD_LEARNER: i128 = 20 * 10_000_000;
+// Defaults only: the live values come from the governance params
+// `key_referral_reward_mentor` / `key_referral_reward_learner`, the same keys
+// the referral contract reads, so the two contracts cannot drift apart.
+const REFERRAL_REWARD_MENTOR: i128 = shared::params::DEFAULT_REFERRAL_REWARD_MENTOR;
+const REFERRAL_REWARD_LEARNER: i128 = shared::params::DEFAULT_REFERRAL_REWARD_LEARNER;
+
+fn referral_reward_mentor(env: &Env) -> i128 {
+    shared::params::get_param(
+        env,
+        &shared::params::key_referral_reward_mentor(),
+        REFERRAL_REWARD_MENTOR,
+    )
+}
+
+fn referral_reward_learner(env: &Env) -> i128 {
+    shared::params::get_param(
+        env,
+        &shared::params::key_referral_reward_learner(),
+        REFERRAL_REWARD_LEARNER,
+    )
+}
 const INSURANCE_YIELD_BPS: i128 = 10;
 
 // ---------------------------------------------------------------------------
@@ -504,6 +523,22 @@ impl ReconciliationEngine {
     /// 2. Referral reward calculation verification
     /// -------------------------------------------------------------------
 
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) -> Result<(), Error> {
+        let admin: Address = env.storage().persistent().get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        admin.require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+        Ok(())
+    }
+
+    /// Governance-only: set the Mentor and Learner referral rewards.
+    pub fn set_referral_rewards(env: Env, caller: Address, mentor: i128, learner: i128) {
+        shared::params::set_param(&env, &caller, &shared::params::key_referral_reward_mentor(), mentor);
+        shared::params::set_param(&env, &caller, &shared::params::key_referral_reward_learner(), learner);
+    }
+
     /// Recompute each referral payout:
     ///   type=Mentor  → base = REFERRAL_REWARD_MENTOR
     ///   type=Learner → base = REFERRAL_REWARD_LEARNER
@@ -530,9 +565,9 @@ impl ReconciliationEngine {
                     LedgerSource::ReferralReward => {
                         // aux_bps == 0 → Learner, aux_bps >= 1 → Mentor (convention).
                         if rec.aux_bps == 0 {
-                            (1u32, REFERRAL_REWARD_LEARNER)
+                            (1u32, referral_reward_learner(&env))
                         } else {
-                            (0u32, REFERRAL_REWARD_MENTOR)
+                            (0u32, referral_reward_mentor(&env))
                         }
                     }
                     LedgerSource::ReferralFeeDist => {
@@ -1461,6 +1496,47 @@ mod tests {
             })
             .collect();
         assert!(mm.len() >= 4, "expected bps + sign + 2*dup; got {:?}", types);
+    }
+
+    #[contract]
+    pub struct MockRbacRec;
+
+    #[contractimpl]
+    impl MockRbacRec {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn governance_updated_referral_reward_changes_validation() {
+        let f = Fixture::setup();
+        let rbac = f.env.register_contract(None, MockRbacRec);
+        f.client().init_protocol_params(&rbac).unwrap();
+        let referrer = Address::generate(&f.env);
+        f.client().append_record(
+            &f.admin, &LedgerSource::ReferralReward,
+            &f.token, &REFERRAL_REWARD_LEARNER, &0u32, &REFERRAL_REWARD_LEARNER,
+            &referrer, &Symbol::new(&f.env, "ref_p"),
+        ).unwrap();
+
+        // Default learner reward: the recorded payout matches.
+        let before = f.client().validate_referral_rewards(
+            &1, &1, &20_000u32, &i128::MAX, &i128::MAX,
+        ).unwrap();
+        assert!(before.get(0).unwrap().matches);
+
+        // Governance halves the learner reward: the same record now mismatches.
+        let governance = Address::generate(&f.env);
+        f.client().set_referral_rewards(
+            &governance, &REFERRAL_REWARD_MENTOR, &(REFERRAL_REWARD_LEARNER / 2),
+        );
+        let after = f.client().validate_referral_rewards(
+            &1, &1, &20_000u32, &i128::MAX, &i128::MAX,
+        ).unwrap();
+        let r = after.get(0).unwrap();
+        assert_eq!(r.base_reward, REFERRAL_REWARD_LEARNER / 2);
+        assert!(!r.matches);
     }
 
     // ======================================================================

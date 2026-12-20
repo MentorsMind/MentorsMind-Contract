@@ -96,6 +96,14 @@ pub fn key_fee_gaming_min_volume() -> Symbol { symbol_short!("FG_MIN_VL") }
 /// Default: 2000 (= 20%).
 pub fn key_dispute_rate_alert_bps() -> Symbol { symbol_short!("DSP_ALRT") }
 
+/// Referral reward for a completed Mentor referral (7-decimal MNT units).
+/// Default: `DEFAULT_REFERRAL_REWARD_MENTOR` (50 MNT).
+pub fn key_referral_reward_mentor() -> Symbol { symbol_short!("REF_MNTR") }
+
+/// Referral reward for a completed Learner referral (7-decimal MNT units).
+/// Default: `DEFAULT_REFERRAL_REWARD_LEARNER` (20 MNT).
+pub fn key_referral_reward_learner() -> Symbol { symbol_short!("REF_LRNR") }
+
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
 // ---------------------------------------------------------------------------
@@ -112,6 +120,8 @@ pub const DEFAULT_SUB_EXPIRY_GRACE: i128  = 7 * 24 * 60 * 60; // 7 days in secon
 pub const DEFAULT_HIGH_LOAD_THRESHOLD: i128 = 1_000;
 pub const DEFAULT_FEE_GAMING_MAX_TRANSACTIONS: i128 = 20;
 pub const DEFAULT_FEE_GAMING_MIN_VOLUME: i128 = 500_000;
+pub const DEFAULT_REFERRAL_REWARD_MENTOR: i128 = 50 * 10_000_000; // 50 MNT
+pub const DEFAULT_REFERRAL_REWARD_LEARNER: i128 = 20 * 10_000_000; // 20 MNT
 
 // ---------------------------------------------------------------------------
 // RBAC role name used to gate set_param
