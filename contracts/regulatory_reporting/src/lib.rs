@@ -4,7 +4,16 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, vec, Address, Env, Symbol, Vec,
 };
 
-const LARGE_TX_THRESHOLD: i128 = 10_000;
+use shared::params::{get_param, key_large_tx_threshold_usd, DEFAULT_LARGE_TX_THRESHOLD_USD};
+
+/// Governance-managed large-transaction threshold (USD, 3 decimals).
+fn large_tx_threshold(env: &Env) -> i128 {
+    get_param(
+        env,
+        &key_large_tx_threshold_usd(),
+        DEFAULT_LARGE_TX_THRESHOLD_USD,
+    )
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +72,28 @@ impl RegulatoryReporting {
         env.storage().persistent().set(&DataKey::ReportCount, &0u32);
     }
 
+    /// Admin-only: record the RBAC contract that authorizes governance
+    /// parameter updates (see `shared::params`).
+    pub fn init_protocol_params(env: Env, rbac_contract: Address) {
+        let admin: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("not initialized");
+        admin.require_auth();
+        shared::params::init_protocol_params(&env, &rbac_contract);
+    }
+
+    /// Governance-only: update the large-transaction threshold (USD, 3 decimals).
+    pub fn set_large_tx_threshold(env: Env, caller: Address, threshold_usd: i128) {
+        shared::params::set_param(&env, &caller, &key_large_tx_threshold_usd(), threshold_usd);
+    }
+
+    /// Current large-transaction threshold (USD, 3 decimals).
+    pub fn get_large_tx_threshold(env: Env) -> i128 {
+        large_tx_threshold(&env)
+    }
+
     /// Called only by the escrow contract to record a transaction.
     pub fn record_transaction(
         env: Env,
@@ -81,7 +112,7 @@ impl RegulatoryReporting {
 
         let ts = env.ledger().timestamp();
         let (year, month) = ts_to_year_month(ts);
-        let large_transaction = amount_usd > LARGE_TX_THRESHOLD;
+        let large_transaction = amount_usd > large_tx_threshold(&env);
 
         let record = TxRecord {
             sender: sender.clone(),
@@ -164,7 +195,7 @@ impl RegulatoryReporting {
         // Only callable by authorized contracts (e.g., treasury, lending_pool)
         // For now, any contract can call - could add whitelist if needed
         
-        if trigger.amount_usd <= LARGE_TX_THRESHOLD {
+        if trigger.amount_usd <= large_tx_threshold(&env) {
             return; // Below threshold, no report needed
         }
 
@@ -457,12 +488,12 @@ mod test {
 
         let asset = symbol_short!("USDC");
         c.record_transaction(&sender, &receiver, &5_000i128, &asset, &false);
-        c.record_transaction(&sender, &receiver, &15_000i128, &asset, &false);
+        c.record_transaction(&sender, &receiver, &15_000_000i128, &asset, &false);
 
         let (year, month) = ts_to_year_month(env.ledger().timestamp());
         let large = c.get_large_transactions(&sender, &year, &month);
         assert_eq!(large.len(), 1);
-        assert_eq!(large.get(0).unwrap().amount_usd, 15_000i128);
+        assert_eq!(large.get(0).unwrap().amount_usd, 15_000_000i128);
         assert!(large.get(0).unwrap().large_transaction);
     }
 
@@ -535,8 +566,8 @@ mod test {
         assert_eq!(c.get_report_count(), 0u32);
 
         let addr = Address::generate(&env);
-        c.record_large_tx(&make_trigger(&env, &addr, 20_000i128));
-        c.record_large_tx(&make_trigger(&env, &addr, 30_000i128));
+        c.record_large_tx(&make_trigger(&env, &addr, 20_000_000i128));
+        c.record_large_tx(&make_trigger(&env, &addr, 30_000_000i128));
 
         assert_eq!(c.get_report_count(), 2u32);
     }
@@ -552,20 +583,20 @@ mod test {
         c.initialize(&admin, &escrow);
 
         let addr = Address::generate(&env);
-        c.record_large_tx(&make_trigger(&env, &addr, 11_000i128));
-        c.record_large_tx(&make_trigger(&env, &addr, 12_000i128));
-        c.record_large_tx(&make_trigger(&env, &addr, 13_000i128));
+        c.record_large_tx(&make_trigger(&env, &addr, 11_000_000i128));
+        c.record_large_tx(&make_trigger(&env, &addr, 12_000_000i128));
+        c.record_large_tx(&make_trigger(&env, &addr, 13_000_000i128));
 
         // Page 0, limit 2 → first two reports
         let page = c.get_reports_page(&0, &2);
         assert_eq!(page.len(), 2);
-        assert_eq!(page.get(0).unwrap().amount_usd, 11_000i128);
-        assert_eq!(page.get(1).unwrap().amount_usd, 12_000i128);
+        assert_eq!(page.get(0).unwrap().amount_usd, 11_000_000i128);
+        assert_eq!(page.get(1).unwrap().amount_usd, 12_000_000i128);
 
         // Page offset 2, limit 10 → remaining one report
         let page2 = c.get_reports_page(&2, &10);
         assert_eq!(page2.len(), 1);
-        assert_eq!(page2.get(0).unwrap().amount_usd, 13_000i128);
+        assert_eq!(page2.get(0).unwrap().amount_usd, 13_000_000i128);
     }
 
     #[test]
@@ -579,9 +610,9 @@ mod test {
         c.initialize(&admin, &escrow);
 
         let addr = Address::generate(&env);
-        c.record_large_tx(&make_trigger(&env, &addr, 20_000i128)); // id=1
-        c.record_large_tx(&make_trigger(&env, &addr, 21_000i128)); // id=2
-        c.record_large_tx(&make_trigger(&env, &addr, 22_000i128)); // id=3
+        c.record_large_tx(&make_trigger(&env, &addr, 20_000_000i128)); // id=1
+        c.record_large_tx(&make_trigger(&env, &addr, 21_000_000i128)); // id=2
+        c.record_large_tx(&make_trigger(&env, &addr, 22_000_000i128)); // id=3
 
         // Mark id=2 as reviewed
         c.mark_reviewed(&2);
@@ -610,12 +641,60 @@ mod test {
 
         let addr = Address::generate(&env);
         // Record 3 reports
-        for amt in [50_000i128, 60_000i128, 70_000i128] {
+        for amt in [50_000_000i128, 60_000_000i128, 70_000_000i128] {
             c.record_large_tx(&make_trigger(&env, &addr, amt));
         }
 
         // Limit of 200 is clamped to MAX_PAGE_SIZE (100); only 3 exist so we get 3
         let page = c.get_reports_page(&0, &200);
         assert_eq!(page.len(), 3);
+    }
+
+    // -------------------------------------------------------------------
+    // Governance-configurable large-transaction threshold (#1550)
+    // -------------------------------------------------------------------
+
+    #[contract]
+    struct MockRbac;
+
+    #[contractimpl]
+    impl MockRbac {
+        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_large_tx_threshold_defaults_to_10_000_usd() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, RegulatoryReporting);
+        let c = RegulatoryReportingClient::new(&env, &id);
+        c.initialize(&Address::generate(&env), &Address::generate(&env));
+
+        assert_eq!(c.get_large_tx_threshold(), 10_000_000i128);
+    }
+
+    #[test]
+    fn test_governance_threshold_update_changes_report_generation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register_contract(None, RegulatoryReporting);
+        let c = RegulatoryReportingClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        c.initialize(&admin, &Address::generate(&env));
+        let rbac = env.register_contract(None, MockRbac);
+        c.init_protocol_params(&rbac);
+
+        let addr = Address::generate(&env);
+        // 50_000 is below the default 10_000_000 threshold: no report.
+        c.record_large_tx(&make_trigger(&env, &addr, 50_000i128));
+        assert_eq!(c.get_report_count(), 0u32);
+
+        // Governance lowers the threshold; the same amount is now reportable.
+        c.set_large_tx_threshold(&admin, &10_000i128);
+        assert_eq!(c.get_large_tx_threshold(), 10_000i128);
+        c.record_large_tx(&make_trigger(&env, &addr, 50_000i128));
+        assert_eq!(c.get_report_count(), 1u32);
     }
 }

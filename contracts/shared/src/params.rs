@@ -91,6 +91,11 @@ pub fn key_fee_gaming_max_transactions() -> Symbol { symbol_short!("FG_MAX_TX") 
 /// Default: `DEFAULT_FEE_GAMING_MIN_VOLUME` (500_000).
 pub fn key_fee_gaming_min_volume() -> Symbol { symbol_short!("FG_MIN_VL") }
 
+/// Amount (in USD, 3-decimal units) above which a transaction is a "large
+/// transaction" for regulatory reporting.
+/// Default: `DEFAULT_LARGE_TX_THRESHOLD_USD` (10_000_000 = 10,000 USD).
+pub fn key_large_tx_threshold_usd() -> Symbol { symbol_short!("LG_TX_USD") }
+
 // ---------------------------------------------------------------------------
 // Compile-time defaults (used as fallback when no governance value is stored)
 // ---------------------------------------------------------------------------
@@ -107,6 +112,7 @@ pub const DEFAULT_SUB_EXPIRY_GRACE: i128  = 7 * 24 * 60 * 60; // 7 days in secon
 pub const DEFAULT_HIGH_LOAD_THRESHOLD: i128 = 1_000;
 pub const DEFAULT_FEE_GAMING_MAX_TRANSACTIONS: i128 = 20;
 pub const DEFAULT_FEE_GAMING_MIN_VOLUME: i128 = 500_000;
+pub const DEFAULT_LARGE_TX_THRESHOLD_USD: i128 = 10_000_000; // 10,000 USD at 3 decimals
 
 // ---------------------------------------------------------------------------
 // RBAC role name used to gate set_param
