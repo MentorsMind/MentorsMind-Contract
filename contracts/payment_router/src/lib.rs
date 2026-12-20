@@ -235,7 +235,13 @@ impl PaymentRouter {
         // MEV protection: detect atomic arbitrage across chains and enforce
         // protocol isolation before any further routing logic runs.
         let interactions = Self::_track_mev_interaction(&env, &learner);
-        let mev_flag = detect_atomic_arbitrage(&env, &learner, interactions);
+        let mev_flag = detect_atomic_arbitrage(
+            &env,
+            &learner,
+            interactions,
+            0,
+            shared::mev_protection::MEV_UNKNOWN_TIME_DELTA_SECS,
+        );
         if !enforce_protocol_isolation(&mev_flag) {
             panic!("MEV protection: atomic arbitrage detected — route rejected");
         }

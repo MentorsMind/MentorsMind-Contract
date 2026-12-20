@@ -20,6 +20,7 @@ pub enum Error {
     SupplyCapExceeded = 6,
     AnnualCapExceeded = 7,
     InvalidCapBps = 8,
+    SelfTransfer = 9,
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +530,9 @@ impl TokenInterface for MNTToken {
         }
 
         let to_addr = to.address();
+        if from == to_addr {
+            panic_with_error!(&env, Error::SelfTransfer);
+        }
         let to_balance = Self::balance(env.clone(), to_addr.clone());
 
         env.storage()
@@ -564,6 +568,9 @@ impl TokenInterface for MNTToken {
         Self::require_not_paused(&env);
         if amount <= 0 {
             panic!("Amount must be positive");
+        }
+        if from == to {
+            panic_with_error!(&env, Error::SelfTransfer);
         }
 
         let allowance = Self::allowance(env.clone(), from.clone(), spender.clone());
@@ -880,6 +887,40 @@ mod test {
         let transfer_data = TransferEventData::try_from_val(&env, &last_event.2).unwrap();
         assert_eq!(transfer_data.to, user2.clone());
         assert_eq!(transfer_data.amount, 300);
+    }
+
+    #[test]
+    fn test_transfer_to_self_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let user = Address::generate(&env);
+        let contract_id = env.register(MNTToken, ());
+        let client = MNTTokenClient::new(&env, &contract_id);
+        client.initialize(&admin);
+        client.mint(&user, &1000);
+
+        let result = client.try_transfer(&user, &user, &100);
+        assert_eq!(result, Err(Ok(Error::SelfTransfer)));
+        assert_eq!(client.balance(&user), 1000);
+    }
+
+    #[test]
+    fn test_transfer_from_to_self_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let spender = Address::generate(&env);
+        let contract_id = env.register(MNTToken, ());
+        let client = MNTTokenClient::new(&env, &contract_id);
+        client.initialize(&admin);
+        client.mint(&owner, &1000);
+        client.approve(&owner, &spender, &500, &100);
+
+        let result = client.try_transfer_from(&spender, &owner, &owner, &100);
+        assert_eq!(result, Err(Ok(Error::SelfTransfer)));
+        assert_eq!(client.allowance(&owner, &spender), 500);
     }
 
     #[test]
