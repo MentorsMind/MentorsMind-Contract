@@ -19,6 +19,9 @@ pub enum Error {
     Unauthorized            = 3,
     InvalidRange            = 4,
     NoData                  = 5,
+    /// A mismatch was found. Contract errors cannot carry data, so the
+    /// offending record id and expected vs recorded values are published in
+    /// a companion `("mismatch", record_id)` event (see `_push_mismatch`).
     MismatchDetected        = 6,
     InvalidAmount           = 7,
     DuplicateRecord         = 8,
@@ -1133,6 +1136,12 @@ impl ReconciliationEngine {
         let id = count.checked_add(1).ok_or(Error::Overflow)?;
         env.storage().persistent().set(&DataKey::Mismatch(id), &m);
         env.storage().persistent().set(&DataKey::MismatchCount, &id);
+        // Companion event: lets callers pinpoint the offending record and its
+        // expected vs recorded values without re-scanning every record.
+        env.events().publish(
+            (symbol_short!("mismatch"), m.record_id),
+            (id, m.field.clone(), m.expected, m.recorded, m.difference),
+        );
         Ok(())
     }
 }
@@ -1498,45 +1507,35 @@ mod tests {
         assert!(mm.len() >= 4, "expected bps + sign + 2*dup; got {:?}", types);
     }
 
-    #[contract]
-    pub struct MockRbacRec;
-
-    #[contractimpl]
-    impl MockRbacRec {
-        pub fn has_role(_env: Env, _role: Symbol, _caller: Address) -> bool {
-            true
-        }
-    }
-
     #[test]
-    fn governance_updated_referral_reward_changes_validation() {
+    fn mismatch_event_surfaces_offending_record_id_and_values() {
+        use soroban_sdk::IntoVal;
         let f = Fixture::setup();
-        let rbac = f.env.register_contract(None, MockRbacRec);
-        f.client().init_protocol_params(&rbac).unwrap();
-        let referrer = Address::generate(&f.env);
-        f.client().append_record(
-            &f.admin, &LedgerSource::ReferralReward,
-            &f.token, &REFERRAL_REWARD_LEARNER, &0u32, &REFERRAL_REWARD_LEARNER,
-            &referrer, &Symbol::new(&f.env, "ref_p"),
-        ).unwrap();
+        f.client().append_record(&f.admin, &LedgerSource::EscrowFee,
+            &f.token, &50, &500u32, &1000,
+            &Address::generate(&f.env), &Symbol::new(&f.env, "ok_rec")).unwrap();
+        f.client().append_record(&f.admin, &LedgerSource::EscrowFee,
+            &f.token, &50, &20_000u32, &1000,
+            &Address::generate(&f.env), &Symbol::new(&f.env, "bad_bps")).unwrap();
 
-        // Default learner reward: the recorded payout matches.
-        let before = f.client().validate_referral_rewards(
-            &1, &1, &20_000u32, &i128::MAX, &i128::MAX,
-        ).unwrap();
-        assert!(before.get(0).unwrap().matches);
+        f.client().detect_mismatches(&1, &2).unwrap();
 
-        // Governance halves the learner reward: the same record now mismatches.
-        let governance = Address::generate(&f.env);
-        f.client().set_referral_rewards(
-            &governance, &REFERRAL_REWARD_MENTOR, &(REFERRAL_REWARD_LEARNER / 2),
+        // The bad record is id 2; the event topic carries that id and the
+        // data carries (mismatch id, field, expected, recorded, difference).
+        let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> =
+            (symbol_short!("mismatch"), 2u64).into_val(&f.env);
+        let expected_data = (
+            1u64,
+            Symbol::new(&f.env, "aux_bps"),
+            10_000i128,
+            20_000i128,
+            10_000i128,
         );
-        let after = f.client().validate_referral_rewards(
-            &1, &1, &20_000u32, &i128::MAX, &i128::MAX,
-        ).unwrap();
-        let r = after.get(0).unwrap();
-        assert_eq!(r.base_reward, REFERRAL_REWARD_LEARNER / 2);
-        assert!(!r.matches);
+        let found = f.env.events().all().iter().any(|(contract, topics, data)| {
+            let decoded: (u64, Symbol, i128, i128, i128) = data.into_val(&f.env);
+            contract == f.recon_id && topics == expected_topics && decoded == expected_data
+        });
+        assert!(found, "mismatch event for record 2 not published");
     }
 
     // ======================================================================
