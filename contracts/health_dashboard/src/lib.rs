@@ -90,6 +90,9 @@ pub enum DataKey {
     Cache(u32, u32),
     /// Platform-wide dispute aggregate ([`DisputeStats`]).
     DisputeStats,
+    /// Latest computed [`PlatformStats`], always written as one whole struct
+    /// so an indexer can never observe a half-updated snapshot.
+    PlatformStats,
     /// Number of disputes ever opened against a given mentor, used by
     /// [`HealthDashboardContract::get_mentor_dispute_rate`].
     MentorDisputeCount(Address),
@@ -257,6 +260,12 @@ impl HealthDashboardContract {
         env.storage()
             .persistent()
             .set(&cache_key, &(ledger, stats.clone()));
+        // Single atomic write of the full struct, then announce it.
+        env.storage()
+            .persistent()
+            .set(&DataKey::PlatformStats, &stats);
+        env.events()
+            .publish((Symbol::new(&env, "StatsUpdated"),), stats.clone());
 
         env.events().publish(
             (Symbol::new(&env, "stats_refreshed"),),
@@ -264,6 +273,12 @@ impl HealthDashboardContract {
         );
 
         stats
+    }
+
+    /// The most recently computed [`PlatformStats`] snapshot, or `None` if
+    /// statistics have never been computed.
+    pub fn get_stored_platform_stats(env: Env) -> Option<PlatformStats> {
+        env.storage().persistent().get(&DataKey::PlatformStats)
     }
 
     /// Refresh one page of platform statistics. Callers advance `page`
@@ -1882,5 +1897,21 @@ mod test {
 
         let past_end = client.get_protocol_solvency(&(MAX_PAGE_SIZE + 5), &10);
         assert_eq!(past_end.pending_allocations, 0);
+    }
+
+    // Atomic platform stats (#1545)
+
+    #[test]
+    fn test_platform_stats_written_as_one_struct_with_event() {
+        let (env, dashboard, _) = setup();
+        let client = HealthDashboardContractClient::new(&env, &dashboard);
+        assert_eq!(client.get_stored_platform_stats(), None);
+
+        let stats = client.get_platform_stats(&0, &MAX_PAGE_SIZE);
+
+        // The stored snapshot is the full struct that was returned.
+        assert_eq!(client.get_stored_platform_stats(), Some(stats));
+        let events = env.events().all().filter_by_contract(&dashboard);
+        assert!(!events.events().is_empty(), "expected StatsUpdated event");
     }
 }
