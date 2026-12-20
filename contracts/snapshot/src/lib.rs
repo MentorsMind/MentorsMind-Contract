@@ -339,6 +339,15 @@ impl SnapshotContract {
             .unwrap_or(0)
     }
 
+    /// Recomputes the checksum over every stored voting-power entry and compares
+    /// it with the hash recorded when the snapshot was finalised.
+    ///
+    /// Returns `false` for unknown snapshots, missing entries, or any mismatch
+    /// (i.e. the stored data was tampered with after recording).
+    pub fn verify_snapshot_checksum(env: Env, snapshot_id: u32) -> bool {
+        Self::verify_snapshot_integrity(env, snapshot_id).unwrap_or(false)
+    }
+
     /// Verifies the integrity of a recorded snapshot against its checksum.
     pub fn verify_snapshot_integrity(env: Env, snapshot_id: u32) -> Result<bool, Error> {
         let stored_checksum: BytesN<32> = match env
@@ -824,6 +833,55 @@ mod test {
 
         // Unknown snapshot ID returns false
         assert!(!client.verify_snapshot_integrity(&999));
+    }
+
+    fn setup_finalized_snapshot(env: &Env) -> (SnapshotContractClient<'_>, Address, Address) {
+        let snapshot_id = env.register(SnapshotContract, ());
+        let staking_id = env.register(MockStaking, ());
+        let delegation_id = env.register(MockDelegation, ());
+        let client = SnapshotContractClient::new(env, &snapshot_id);
+        let staking = MockStakingClient::new(env, &staking_id);
+
+        let admin = Address::generate(env);
+        client.initialize(&admin, &staking_id, &delegation_id);
+
+        let voter1 = Address::generate(env);
+        let voter2 = Address::generate(env);
+        staking.set_total_staked(&1000);
+        staking.set_stakers(&Vec::from_array(env, [voter1.clone(), voter2.clone()]));
+        staking.set_stake(&voter1, &400);
+        staking.set_stake(&voter2, &600);
+
+        record_snapshot_in_pages(&client, 1, 2, 1);
+        (client, snapshot_id, voter1)
+    }
+
+    #[test]
+    fn test_verify_snapshot_checksum_clean() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _, _) = setup_finalized_snapshot(&env);
+
+        assert!(client.verify_snapshot_checksum(&1));
+        // Unknown snapshot never verifies.
+        assert!(!client.verify_snapshot_checksum(&999));
+    }
+
+    #[test]
+    fn test_verify_snapshot_checksum_detects_tampering() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, contract_id, voter1) = setup_finalized_snapshot(&env);
+        assert!(client.verify_snapshot_checksum(&1));
+
+        // Tamper with a stored voting-power entry after the checksum was recorded.
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Snapshot(1, voter1.clone()), &999_999i128);
+        });
+
+        assert!(!client.verify_snapshot_checksum(&1));
     }
 
     // ========================================================================

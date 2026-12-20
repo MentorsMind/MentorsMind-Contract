@@ -1753,6 +1753,16 @@ impl GovernanceContract {
             .expect("proposal not found")
     }
 
+    /// Returns true when the proposal exists and has been executed.
+    /// Used by other contracts (e.g. MNT token) to gate privileged actions.
+    pub fn is_proposal_executed(env: Env, id: u32) -> bool {
+        env.storage()
+            .persistent()
+            .get::<_, Proposal>(&DataKey::Proposal(id))
+            .map(|p| p.status == ProposalStatus::Executed)
+            .unwrap_or(false)
+    }
+
     pub fn get_active_proposal_count(env: Env) -> u32 {
         env.storage()
             .persistent()
