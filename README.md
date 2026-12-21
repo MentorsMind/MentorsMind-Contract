@@ -250,3 +250,6 @@ MIT License (see `LICENSE` if present in the repository).
 
 <!-- handsoff-issue-1030 -->
 - #1030: Add get_schedule_page paginated view to  lib.rs
+
+<!-- handsoff-issue-1631 -->
+- #1631: Multisig Admin: Key Rotation Proposal Does Not Archive Old Key
