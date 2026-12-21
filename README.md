@@ -253,3 +253,6 @@ MIT License (see `LICENSE` if present in the repository).
 
 <!-- handsoff-issue-1631 -->
 - #1631: Multisig Admin: Key Rotation Proposal Does Not Archive Old Key
+
+<!-- handsoff-issue-1632 -->
+- #1632: Governance: `MIN_PROPOSER_BALANCE_SYM` Not Checked at Vote Time
