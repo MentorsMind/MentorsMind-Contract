@@ -1,7 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
+    contract, contractclient, contractevent, contractimpl, contracttype, symbol_short, Address,
+    Env, Symbol,
 };
 
 const PAUSED: Symbol = symbol_short!("PAUSED");
@@ -29,6 +30,12 @@ const HEALTH_TS: Symbol = symbol_short!("HEALTH_TS");
 /// Key for whether the yield contract interface has been validated.
 const IFACE_VALID: Symbol = symbol_short!("IFACE_OK");
 
+/// Key for the interface version recorded at the last successful validation.
+const IFACE_VERSION: Symbol = symbol_short!("IFACE_VER");
+
+/// Key for the timestamp of the last interface validation attempt.
+const IFACE_CHECK_TS: Symbol = symbol_short!("IFACE_TS");
+
 /// Ledger sequence of the last executed health check. Guards against two
 /// invocations in the same ledger both passing the interval check.
 const HEALTH_SEQ: Symbol = symbol_short!("HEALTH_SQ");
@@ -38,6 +45,70 @@ const HEALTH_LOCK: Symbol = symbol_short!("HEALTH_LK");
 
 /// Minimum seconds between on-chain health checks to avoid excessive calls.
 const HEALTH_CHECK_INTERVAL: u64 = 300; // 5 minutes
+
+/// Minimal probe interface expected of the registered yield contract.
+///
+/// The guardian calls `interface_version` on every health-check cycle. If the
+/// yield contract is upgraded in a breaking way (the entry point is removed or
+/// the reported version changes), the probe fails and the interface is
+/// invalidated.
+#[contractclient(name = "YieldInterfaceProbeClient")]
+pub trait YieldInterfaceProbe {
+    /// Version identifier of the yield contract's public interface.
+    fn interface_version(env: Env) -> u32;
+}
+
+/// Call the yield contract's `interface_version` probe.
+///
+/// Uses `try_invoke_contract` under the hood so that a trapped call (missing
+/// entry point, failed contract, etc.) is reported as an `Err` rather than
+/// aborting the health check.
+fn probe_yield_interface(env: &Env, contract: &Address) -> Result<u32, Symbol> {
+    let client = YieldInterfaceProbeClient::new(env, contract);
+    match client.try_interface_version() {
+        Ok(Ok(version)) => Ok(version),
+        _ => Err(symbol_short!("probe")),
+    }
+}
+
+/// Re-validate the registered yield contract's interface.
+///
+/// If the probe fails or reports a different version than the one recorded at
+/// validation time, `IFACE_VALID` is cleared so consumers fall back to the safe
+/// path, and an `iface_bad` event is emitted. Does nothing when no contract is
+/// registered or the interface is already invalid (recovery requires an
+/// explicit admin `validate_yield_interface` call).
+fn revalidate_yield_interface(env: &Env) {
+    let yield_contract: Address = match env.storage().instance().get(&YIELD_CONTRACT) {
+        Some(addr) => addr,
+        None => return,
+    };
+    let validated: bool = env.storage().instance().get(&IFACE_VALID).unwrap_or(false);
+    if !validated {
+        return;
+    }
+
+    let expected: u32 = env.storage().instance().get(&IFACE_VERSION).unwrap_or(0);
+    let now = env.ledger().timestamp();
+    let reason = match probe_yield_interface(env, &yield_contract) {
+        Ok(version) if version == expected => {
+            env.storage().instance().set(&IFACE_CHECK_TS, &now);
+            return;
+        }
+        Ok(_) => symbol_short!("version"),
+        Err(reason) => reason,
+    };
+
+    env.storage().instance().set(&IFACE_CHECK_TS, &now);
+    env.storage().instance().set(&IFACE_VALID, &false);
+    GuardianIfaceInvalidEvent {
+        category: symbol_short!("guardian"),
+        action: symbol_short!("iface_bad"),
+        contract: yield_contract,
+        reason,
+    }
+    .publish(env);
+}
 
 /// Yield contract health status returned by `yield_health`.
 #[contracttype]
@@ -105,6 +176,17 @@ struct GuardianTimestampEvent {
     #[topic]
     action: Symbol,
     timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone)]
+struct GuardianIfaceInvalidEvent {
+    #[topic]
+    category: Symbol,
+    #[topic]
+    action: Symbol,
+    contract: Address,
+    reason: Symbol,
 }
 
 #[contract]
@@ -236,6 +318,8 @@ impl PauseGuardian {
         env.storage().instance().set(&YIELD_CONTRACT, &yield_contract);
         // Invalidate previous check whenever the address changes.
         env.storage().instance().set(&IFACE_VALID, &false);
+        env.storage().instance().remove(&IFACE_VERSION);
+        env.storage().instance().remove(&IFACE_CHECK_TS);
         env.events().publish(
             (symbol_short!("guardian"), symbol_short!("yld_set")),
             yield_contract,
@@ -249,23 +333,35 @@ impl PauseGuardian {
 
     /// Mark the yield contract interface as validated.
     ///
-    /// Call this after confirming off-chain (or via a cross-contract probe)
-    /// that the registered yield contract exposes the expected interface.
+    /// Probes the registered yield contract via `interface_version`, records
+    /// the reported version, and marks the interface valid. Re-validation
+    /// during health checks compares against this recorded version.
+    ///
     /// Admin only.
     ///
-    /// # Validation requirements
-    /// - A yield contract must be registered (`set_yield_contract`).
-    /// - The caller must be the admin.
+    /// # Panics
+    /// - If no yield contract has been registered.
+    /// - If the yield contract does not respond to the interface probe.
     pub fn validate_yield_interface(env: Env) {
         let admin: Address = env.storage().instance().get(&ADMIN).expect("not initialized");
         admin.require_auth();
-        if !env.storage().instance().has(&YIELD_CONTRACT) {
-            panic!("yield contract not registered");
-        }
+        let yield_contract: Address = env
+            .storage()
+            .instance()
+            .get(&YIELD_CONTRACT)
+            .expect("yield contract not registered");
+        let version = match probe_yield_interface(&env, &yield_contract) {
+            Ok(version) => version,
+            Err(_) => panic!("yield interface probe failed"),
+        };
         env.storage().instance().set(&IFACE_VALID, &true);
+        env.storage().instance().set(&IFACE_VERSION, &version);
+        env.storage()
+            .instance()
+            .set(&IFACE_CHECK_TS, &env.ledger().timestamp());
         env.events().publish(
             (symbol_short!("guardian"), symbol_short!("iface_ok")),
-            (),
+            version,
         );
     }
 
@@ -275,6 +371,17 @@ impl PauseGuardian {
         env.storage().instance().get(&IFACE_VALID).unwrap_or(false)
     }
 
+    /// Ledger timestamp of the last interface validation attempt (0 if never
+    /// checked).
+    pub fn last_interface_check_at(env: Env) -> u64 {
+        env.storage().instance().get(&IFACE_CHECK_TS).unwrap_or(0)
+    }
+
+    /// Interface version recorded at the last successful validation, if any.
+    pub fn yield_interface_version(env: Env) -> Option<u32> {
+        env.storage().instance().get(&IFACE_VERSION)
+    }
+
     // ─── Health check ─────────────────────────────────────────────────────
 
     /// Perform a lightweight on-chain health check of the yield integration.
@@ -282,6 +389,12 @@ impl PauseGuardian {
     /// Records the current timestamp and returns a `YieldHealth` snapshot.
     /// Rate-limited to one call per `HEALTH_CHECK_INTERVAL` seconds; subsequent
     /// calls within the window are no-ops (still return the current status).
+    ///
+    /// Each executed health-check cycle re-validates the registered yield
+    /// contract's interface, so an upgrade that changes the interface is
+    /// detected within one cycle (well within the 24-hour requirement). On
+    /// failure the interface is marked invalid and an `iface_bad` event is
+    /// emitted.
     ///
     /// The guard is enforced atomically:
     /// - an instance-level lock rejects any re-entrant call while a check is
@@ -310,6 +423,8 @@ impl PauseGuardian {
             env.storage().instance().set(&HEALTH_LOCK, &true);
             env.storage().instance().set(&HEALTH_TS, &now);
             env.storage().instance().set(&HEALTH_SEQ, &seq);
+
+            revalidate_yield_interface(&env);
 
             env.events().publish(
                 (symbol_short!("guardian"), symbol_short!("health")),
@@ -407,13 +522,52 @@ impl PauseGuardian {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use soroban_sdk::{
-        testutils::{Address as _, Events, Ledger},
-        Env,
-    };
+    extern crate std;
 
-    fn setup() -> (Env, soroban_sdk::Address, PauseGuardianClient) {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
+    use soroban_sdk::xdr::{ContractEventBody, ScAddress};
+    use soroban_sdk::{IntoVal, TryFromVal, Val, Vec};
+
+    /// Mock yield contract exposing the probe entry point. Tests can change
+    /// the reported version or disable the entry point to simulate an upgrade
+    /// whose interface changed.
+    mod mock_yield {
+        use soroban_sdk::{contract, contractimpl, symbol_short, Env, Symbol};
+
+        const VERSION: Symbol = symbol_short!("VERSION");
+        const BROKEN: Symbol = symbol_short!("BROKEN");
+
+        #[contract]
+        pub struct MockYieldContract;
+
+        #[contractimpl]
+        impl MockYieldContract {
+            pub fn init(env: Env, version: u32) {
+                env.storage().instance().set(&VERSION, &version);
+                env.storage().instance().set(&BROKEN, &false);
+            }
+
+            pub fn interface_version(env: Env) -> u32 {
+                if env.storage().instance().get(&BROKEN).unwrap_or(false) {
+                    panic!("interface_version removed");
+                }
+                env.storage().instance().get(&VERSION).unwrap_or(1)
+            }
+
+            /// Simulate an upgrade that changes the interface version.
+            pub fn set_interface_version(env: Env, version: u32) {
+                env.storage().instance().set(&VERSION, &version);
+            }
+
+            /// Simulate a breaking upgrade that removes the probe entry point.
+            pub fn set_interface_broken(env: Env, broken: bool) {
+                env.storage().instance().set(&BROKEN, &broken);
+            }
+        }
+    }
+
+    fn setup() -> (Env, soroban_sdk::Address, PauseGuardianClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
@@ -421,6 +575,62 @@ mod tests {
         let client = PauseGuardianClient::new(&env, &id);
         client.initialize(&admin);
         (env, admin, client)
+    }
+
+    fn deploy_yield(
+        env: &Env,
+        version: u32,
+    ) -> (Address, mock_yield::MockYieldContractClient<'static>) {
+        let id = env.register(mock_yield::MockYieldContract, ());
+        let client = mock_yield::MockYieldContractClient::new(env, &id);
+        client.init(&version);
+        (id, client)
+    }
+
+    /// Events from the last invocation as `(contract, topics, data)` tuples.
+    fn all_events(env: &Env) -> std::vec::Vec<(Address, Vec<Val>, Val)> {
+        env.events()
+            .all()
+            .events()
+            .iter()
+            .map(|e| {
+                let contract = Address::try_from_val(
+                    env,
+                    &ScAddress::Contract(e.contract_id.clone().unwrap()),
+                )
+                .unwrap();
+                let ContractEventBody::V0(body) = &e.body;
+                let mut topics = Vec::new(env);
+                for t in body.topics.iter() {
+                    topics.push_back(Val::try_from_val(env, t).unwrap());
+                }
+                (contract, topics, Val::try_from_val(env, &body.data).unwrap())
+            })
+            .collect()
+    }
+
+    fn has_guardian_action(
+        env: &Env,
+        events: &std::vec::Vec<(Address, Vec<Val>, Val)>,
+        action: Symbol,
+    ) -> bool {
+        let action_val: Val = action.into_val(env);
+        let category_val: Val = symbol_short!("guardian").into_val(env);
+        events.iter().any(|(_, topics, _)| {
+            let mut has_action = false;
+            let mut has_category = false;
+            for i in 0..topics.len() {
+                if let Some(t) = topics.get(i) {
+                    if t.shallow_eq(&action_val) {
+                        has_action = true;
+                    }
+                    if t.shallow_eq(&category_val) {
+                        has_category = true;
+                    }
+                }
+            }
+            has_action && has_category
+        })
     }
 
     // ─── existing tests ───────────────────────────────────────────────────
@@ -460,13 +670,13 @@ mod tests {
     #[test]
     fn test_set_yield_contract_clears_validation() {
         let (env, admin, client) = setup();
-        let yield_addr = Address::generate(&env);
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&yield_addr);
         assert!(!client.is_yield_interface_valid());
         client.validate_yield_interface();
         assert!(client.is_yield_interface_valid());
         // Registering a new contract invalidates the prior validation.
-        let new_yield = Address::generate(&env);
+        let (new_yield, _new_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&new_yield);
         assert!(!client.is_yield_interface_valid());
         let _ = admin; // keep admin in scope
@@ -479,12 +689,21 @@ mod tests {
         client.validate_yield_interface();
     }
 
+    #[test]
+    #[should_panic(expected = "yield interface probe failed")]
+    fn test_validate_rejects_unresponsive_contract() {
+        let (env, _admin, client) = setup();
+        let not_a_contract = Address::generate(&env);
+        client.set_yield_contract(&not_a_contract);
+        client.validate_yield_interface();
+    }
+
     // ─── #418: health check ───────────────────────────────────────────────
 
     #[test]
     fn test_yield_health_operational_when_not_paused() {
         let (env, admin, client) = setup();
-        let yield_addr = Address::generate(&env);
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&yield_addr);
         client.validate_yield_interface();
         let health = client.check_yield_health();
@@ -518,7 +737,7 @@ mod tests {
     #[test]
     fn test_should_not_use_fallback_when_healthy_and_validated() {
         let (env, _admin, client) = setup();
-        let yield_addr = Address::generate(&env);
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&yield_addr);
         client.validate_yield_interface();
         assert!(!client.should_use_fallback());
@@ -527,7 +746,7 @@ mod tests {
     #[test]
     fn test_should_use_fallback_when_circuit_tripped() {
         let (env, _admin, client) = setup();
-        let yield_addr = Address::generate(&env);
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&yield_addr);
         client.validate_yield_interface();
         // Trip the breaker
@@ -598,7 +817,7 @@ mod tests {
     #[test]
     fn test_monitor_system_health_healthy_when_validated() {
         let (env, _admin, client) = setup();
-        let yield_addr = Address::generate(&env);
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&yield_addr);
         client.validate_yield_interface();
         // Now: not paused, 0 failures, validated = true
@@ -683,7 +902,7 @@ mod tests {
     #[test]
     fn test_threshold_affects_monitoring_and_disruption() {
         let (env, _admin, client) = setup();
-        let yield_addr = Address::generate(&env);
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
         client.set_yield_contract(&yield_addr);
         client.validate_yield_interface();
         client.set_circuit_threshold(&10);
@@ -707,7 +926,7 @@ mod tests {
 
     fn health_events(env: &Env) -> u32 {
         let mut n = 0u32;
-        for (_, topics, _) in env.events().all().iter() {
+        for (_, topics, _) in all_events(env) {
             if topics.len() == 2 {
                 let action: Result<Symbol, _> =
                     soroban_sdk::TryFromVal::try_from_val(env, &topics.get(1).unwrap());
@@ -787,5 +1006,134 @@ mod tests {
             env.storage().instance().set(&HEALTH_LOCK, &true);
         });
         client.check_yield_health();
+    }
+
+    // ── Periodic interface re-validation ──────────────────────────────────
+
+    fn set_ledger(env: &Env, timestamp: u64, sequence: u32) {
+        env.ledger().with_mut(|li| {
+            li.timestamp = timestamp;
+            li.sequence_number = sequence;
+        });
+    }
+
+    #[test]
+    fn test_revalidation_passes_when_interface_unchanged() {
+        let (env, _admin, client) = setup();
+        let (yield_addr, _yield_client) = deploy_yield(&env, 1);
+        client.set_yield_contract(&yield_addr);
+        client.validate_yield_interface();
+
+        set_ledger(&env, HEALTH_CHECK_INTERVAL + 1, 2);
+        let health = client.check_yield_health();
+
+        assert!(health.check_executed);
+        assert!(health.interface_validated);
+        assert!(client.is_yield_interface_valid());
+        assert_eq!(client.yield_interface_version(), Some(1));
+        assert_eq!(client.last_interface_check_at(), HEALTH_CHECK_INTERVAL + 1);
+    }
+
+    #[test]
+    fn test_revalidation_detects_version_change_and_clears_flag() {
+        let (env, _admin, client) = setup();
+        let (yield_addr, yield_client) = deploy_yield(&env, 1);
+        client.set_yield_contract(&yield_addr);
+        client.validate_yield_interface();
+        assert!(client.is_yield_interface_valid());
+
+        // Simulate an upgrade that bumps the interface version.
+        yield_client.set_interface_version(&2);
+
+        set_ledger(&env, HEALTH_CHECK_INTERVAL + 1, 2);
+        let health = client.check_yield_health();
+        let events = all_events(&env);
+
+        assert!(!health.interface_validated);
+        assert!(!client.is_yield_interface_valid());
+        assert!(client.should_use_fallback());
+        assert!(has_guardian_action(
+            &env,
+            &events,
+            symbol_short!("iface_bad")
+        ));
+    }
+
+    #[test]
+    fn test_revalidation_detects_removed_entry_point() {
+        let (env, _admin, client) = setup();
+        let (yield_addr, yield_client) = deploy_yield(&env, 1);
+        client.set_yield_contract(&yield_addr);
+        client.validate_yield_interface();
+
+        // Simulate a breaking upgrade that removes `interface_version`.
+        yield_client.set_interface_broken(&true);
+
+        set_ledger(&env, HEALTH_CHECK_INTERVAL + 1, 2);
+        let health = client.check_yield_health();
+        let events = all_events(&env);
+
+        assert!(!health.interface_validated);
+        assert!(!client.is_yield_interface_valid());
+        assert!(client.should_use_fallback());
+        assert!(has_guardian_action(
+            &env,
+            &events,
+            symbol_short!("iface_bad")
+        ));
+    }
+
+    #[test]
+    fn test_revalidation_detects_change_after_24_hours() {
+        let (env, _admin, client) = setup();
+        let (yield_addr, yield_client) = deploy_yield(&env, 1);
+        client.set_yield_contract(&yield_addr);
+        client.validate_yield_interface();
+
+        // A day passes and the yield contract's interface changed.
+        yield_client.set_interface_version(&2);
+        set_ledger(&env, 24 * 60 * 60, 3);
+
+        let health = client.check_yield_health();
+        let events = all_events(&env);
+        assert!(!health.interface_validated);
+        assert!(!client.is_yield_interface_valid());
+        assert_eq!(client.last_interface_check_at(), 24 * 60 * 60);
+        assert!(has_guardian_action(
+            &env,
+            &events,
+            symbol_short!("iface_bad")
+        ));
+    }
+
+    #[test]
+    fn test_revalidation_only_runs_on_health_check_cycle_and_can_recover() {
+        let (env, _admin, client) = setup();
+        let (yield_addr, yield_client) = deploy_yield(&env, 1);
+        client.set_yield_contract(&yield_addr);
+        client.validate_yield_interface();
+
+        yield_client.set_interface_version(&2);
+        set_ledger(&env, HEALTH_CHECK_INTERVAL + 1, 2);
+        assert!(client.check_yield_health().check_executed);
+        assert!(!client.is_yield_interface_valid());
+
+        // Recovery requires explicit admin validation against the new interface.
+        client.validate_yield_interface();
+        assert!(client.is_yield_interface_valid());
+        assert_eq!(client.yield_interface_version(), Some(2));
+
+        // Next call in the same ledger sequence is skipped, so no probe runs
+        // even if the interface changes again.
+        yield_client.set_interface_version(&3);
+        assert!(!client.check_yield_health().check_executed);
+        assert!(client.is_yield_interface_valid());
+
+        // A new ledger past the interval runs the probe and detects the change.
+        set_ledger(&env, 2 * (HEALTH_CHECK_INTERVAL + 1), 3);
+        let health = client.check_yield_health();
+        assert!(health.check_executed);
+        assert!(!health.interface_validated);
+        assert!(!client.is_yield_interface_valid());
     }
 }
